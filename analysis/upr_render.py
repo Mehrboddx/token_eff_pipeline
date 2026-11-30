@@ -20,7 +20,7 @@ from core.console import utf8_console
 from core.selection import SelectionConfig, fuse_scores, select_units, zscore
 from core.token_wise import CompressionResult
 from core.units import render_units
-from eval.longmemeval import CompressionSettings, build_tokenwise, compress_question, load_items
+from eval.longmemeval import CompressionSettings, build_tokenwise, compress_question, dataset_label, load_items
 
 utf8_console()
 
@@ -32,6 +32,8 @@ def refuse_to_load():
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--upr", required=True)
+    parser.add_argument("--dataset", default="longmemeval_s", choices=["longmemeval_s", "locomo"])
+    parser.add_argument("--run", type=int, default=61, help="run number recorded in run_start")
     parser.add_argument("--budget", type=int, default=1000)
     parser.add_argument("--gamma", type=float, default=0.5)
     parser.add_argument("--weight", type=float, default=0.25)
@@ -69,11 +71,11 @@ def main():
     tokenwise.compress_units = compress_units
     settings = CompressionSettings(token_budget=args.budget)
     with open(args.out, "w", encoding="utf-8") as out:
-        out.write(json.dumps({"timestamp": datetime.now().isoformat(), "event": "run_start", "run": 61, "stage": "compress",
-                              "dataset": "xiaowu0162/LongMemEval:longmemeval_s", "compressor": "cpc", "cpc_preset": "mistral",
+        out.write(json.dumps({"timestamp": datetime.now().isoformat(), "event": "run_start", "run": args.run, "stage": "compress",
+                              "dataset": dataset_label(args.dataset), "compressor": "cpc", "cpc_preset": "mistral",
                               "token_budget": args.budget, "selection": {"provence_weight": args.weight},
                               "upr": {"scores": args.upr, "gamma": args.gamma}, "configs": ["compressed_cpc"]}) + "\n")
-        for index, item in enumerate(load_items("longmemeval_s"), 1):
+        for index, item in enumerate(load_items(args.dataset), 1):
             current["upr"] = upr.get(item["question_id"])
             described, mode, question, info = compress_question(item, tokenwise, settings)
             out.write(json.dumps({"timestamp": datetime.now().isoformat(), "event": "result", "config": "compressed_cpc",
