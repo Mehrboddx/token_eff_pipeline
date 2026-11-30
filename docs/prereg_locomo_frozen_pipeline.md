@@ -49,4 +49,32 @@ it is.
 
 ## Deviations
 
-(none yet)
+None in the pipeline. Bookkeeping only: the UPR 1k contexts are run 0099
+(`logs/eval_longmemeval_run0099_compress_locomo_cpc-mistral_b1000_fuse0.25_upr.jsonl`), and run 0100 is the same
+render with gamma 0 (plain fusion 1k), used for S2 only. UPR ran with batch 32, as on LongMemEval (batch does not
+change scores). No API errors remained in any answer log.
+
+## Result (2026-11-30)
+
+**H1 is not supported. The pipeline is significantly worse than its baseline on LoCoMo.**
+
+| arm (Gemini 2.5 Flash, t0) | accuracy | mean tokens |
+|---|---|---|
+| fusion 4k, plain reader (run 0054, baseline) | 82.1 | 4,002 |
+| fusion 4k, memory reader | 83.2 | 4,002 |
+| fusion + UPR 1k, memory reader | 78.2 | 999 |
+| **frozen pipeline (1k -> 4k on MISSING)** | **79.5** | 1,331 |
+
+- H1: pipeline vs baseline, 61 better / 101 worse, exact McNemar p = 0.0021 (in the wrong direction).
+- S1: memory vs plain reader at 4k, 73 / 56, p = 0.16 (+1.1; temporal +4.4).
+- S2: evidence-turn recall at 1k, fusion 93.2 vs + UPR 92.6 (-0.6, 95% CI over the 10 conversations
+  [-1.35, +0.12]); all evidence kept 87.8 vs 86.7; UPR better on 24 questions, worse on 52.
+- S3: 8.3% escalated (128/1,540); the pipeline uses 1,331 tokens, a third of fusion 4k.
+
+By type (plain 4k / pipeline): multi-hop 67.0 / 59.2, open-domain 68.8 / 67.7, single-hop 90.8 / 87.8,
+temporal 76.3 / 79.1.
+
+Reading: the classifier answered FOUND for 1,412 questions, but only 81.9% of those were right, so the cascade
+escalates too few of the 1k misses (on MISSING, 1k is right 38.3% vs 4k 53.1%). UPR, which held out at +2.7 recall
+on LongMemEval, does not help retrieval here. The LongMemEval gain of the pipeline does not generalise; the memory
+reader is the only part that points the same way on both datasets, and on LoCoMo it is not significant.
