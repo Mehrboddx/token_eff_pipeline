@@ -75,7 +75,9 @@ def generate_hf(rows: list[dict], max_new: int, batch: int) -> list[tuple[str, i
             ids = new[j]
             n = int((ids != tok.pad_token_id).sum())
             results[i] = (tok.decode(ids, skip_special_tokens=True), n)
-        print(f"{start + len(idx)}/{len(rows)} done, {time.time() - t0:.0f}s", flush=True)
+        peak = torch.cuda.max_memory_allocated() / 2**30
+        print(f"{start + len(idx)}/{len(rows)} done, {time.time() - t0:.0f}s, peak {peak:.1f} GiB, "
+              f"max new {max(r[1] for r in results if r):d}", flush=True)
     return results  # type: ignore[return-value]
 
 
