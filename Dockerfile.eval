@@ -26,6 +26,11 @@ RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/wh
 
 COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
+# Triton kernels for linear-attention layers (Qwen3.5's gated delta rule). Without them transformers
+# falls back to a slow reference implementation whose outputs differ from served models
+# (integrations/commbench). Pinned so torch and transformers stay as installed above.
+RUN pip freeze | grep -iE "^(torch|transformers)==" > /tmp/pins.txt \
+    && pip install --no-cache-dir -c /tmp/pins.txt flash-linear-attention
 # spaCy's small English pipeline for --source ner entity keys (eval/entity_keys.py).
 RUN python -m spacy download en_core_web_sm
 
