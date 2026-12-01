@@ -118,8 +118,11 @@ def main() -> None:
         from transformers import AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(MODEL)
-        diffs = [len(tok.apply_chat_template(messages(r), tokenize=True, add_generation_prompt=True))
-                 - r["receiver_input_tokens"] for r in rows]
+        def n_prompt(r):
+            text = tok.apply_chat_template(messages(r), tokenize=False, add_generation_prompt=True)
+            return len(tok(text, add_special_tokens=False)["input_ids"])
+
+        diffs = [n_prompt(r) - r["receiver_input_tokens"] for r in rows]
         print(json.dumps({"data": str(args.data), "history": args.history, "n": len(diffs),
                           "exact": sum(d == 0 for d in diffs), "mean_diff": round(sum(diffs) / len(diffs), 1),
                           "min": min(diffs), "max": max(diffs)}), flush=True)
