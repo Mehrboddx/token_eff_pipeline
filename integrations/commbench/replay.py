@@ -1,0 +1,129 @@
+"""Replay the receiver of Xie et al. ("Bayes-Sufficient Compression Is Not Enough", NeurIPS 2026) on the
+exact receiver inputs they released (github.com/Yydc/Communication, data/<benchmark>/*.jsonl).
+
+Each released record holds the full receiver_input the paper's receiver saw: the local observation, then either
+"[No coordination message ...]" (receiver-only) or the stored sender message (multi-agent), then the candidate
+lists. We send it with their receiver system prompt to Qwen/Qwen3.5-9B (their receiver), greedy, max 4096 new
+tokens, default chat template (thinking on, as their stored outputs imply; the visible answer is the text after
+</think>), and score it with their parser, near-miss matcher and exact match (scoring.py).
+
+Output: one JSONL row per record with our prediction and hits next to theirs, and a summary line per file.
+
+    python -m integrations.commbench.replay --data data/commbench/contextbench/qwen-receiver-only.jsonl \
+        --out logs/commbench/contextbench_ro.jsonl [--limit N] [--engine vllm|hf]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from collections import defaultdict
+from pathlib import Path
+
+from integrations.commbench.scoring import RECEIVER_SYSTEM_PROMPT, score
+
+MODEL = "Qwen/Qwen3.5-9B"
+
+
+def load_records(path: Path, dedupe_last: bool, last_n: int | None) -> list[dict]:
+    rows = [json.loads(line) for line in path.open(encoding="utf-8") if line.strip()]
+    if dedupe_last:  # paper_slices "dedupe: last": keep the last record per (instance, step)
+        keep = {}
+        for row in rows:
+            keep[(row["instance_id"], row["step_t"])] = row
+        rows = list(keep.values())
+    if last_n:
+        rows = rows[-last_n:]
+    return rows
+
+
+def messages(row: dict) -> list[dict]:
+    return [{"role": "system", "content": RECEIVER_SYSTEM_PROMPT}, {"role": "user", "content": row["receiver_input"]}]
+
+
+def generate_vllm(rows: list[dict], max_new: int, max_len: int) -> list[tuple[str, int]]:
+    from vllm import LLM, SamplingParams
+
+    llm = LLM(MODEL, dtype="bfloat16", max_model_len=max_len, gpu_memory_utilization=0.85, seed=0)
+    params = SamplingParams(temperature=0.0, max_tokens=max_new)
+    outs = llm.chat([messages(r) for r in rows], params, use_tqdm=True)
+    return [(o.outputs[0].text, len(o.outputs[0].token_ids)) for o in outs]
+
+
+def generate_hf(rows: list[dict], max_new: int, batch: int) -> list[tuple[str, int]]:
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(MODEL)
+    tok.padding_side = "left"
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16, device_map="cuda:0").eval()
+    prompts = [tok.apply_chat_template(messages(r), tokenize=False, add_generation_prompt=True) for r in rows]
+    order = sorted(range(len(rows)), key=lambda i: len(prompts[i]))  # similar lengths per batch, less padding
+    results: list[tuple[str, int] | None] = [None] * len(rows)
+    t0 = time.time()
+    for start in range(0, len(order), batch):
+        idx = order[start : start + batch]
+        enc = tok([prompts[i] for i in idx], return_tensors="pt", padding=True, add_special_tokens=False).to("cuda:0")
+        with torch.inference_mode():
+            gen = model.generate(**enc, max_new_tokens=max_new, do_sample=False, pad_token_id=tok.pad_token_id)
+        new = gen[:, enc["input_ids"].shape[1] :]
+        for j, i in enumerate(idx):
+            ids = new[j]
+            n = int((ids != tok.pad_token_id).sum())
+            results[i] = (tok.decode(ids, skip_special_tokens=True), n)
+        print(f"{start + len(idx)}/{len(rows)} done, {time.time() - t0:.0f}s", flush=True)
+    return results  # type: ignore[return-value]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", required=True, type=Path)
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--engine", choices=["vllm", "hf"], default="vllm")
+    ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--dedupe-last", action="store_true")
+    ap.add_argument("--last-n", type=int, default=None)
+    ap.add_argument("--max-new", type=int, default=4096)
+    ap.add_argument("--max-len", type=int, default=32768)
+    ap.add_argument("--batch", type=int, default=4)
+    args = ap.parse_args()
+
+    rows = load_records(args.data, args.dedupe_last, args.last_n)
+    if args.limit:
+        rows = rows[: args.limit]
+    print(f"{len(rows)} records from {args.data}", flush=True)
+    gens = generate_vllm(rows, args.max_new, args.max_len) if args.engine == "vllm" else generate_hf(rows, args.max_new, args.batch)
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    totals = defaultdict(float)
+    with args.out.open("w", encoding="utf-8") as fh:
+        for row, (text, ntok) in zip(rows, gens):
+            ours = score(text, row["receiver_input"], row["action_type_gold"], row["artifact_gold"])
+            rec = {"instance_id": row["instance_id"], "step_t": row["step_t"], "seed": row.get("seed"),
+                   "gold": [row["action_type_gold"], row["artifact_gold"]], "output": text, "output_tokens": ntok,
+                   **ours, "theirs": {k: row[k] for k in ("action_type_pred", "artifact_pred", "hit_action",
+                                                           "hit_artifact", "hit_joint")}}
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            totals["n"] += 1
+            totals["ours_hj"] += ours["hit_joint"]
+            totals["theirs_hj"] += bool(row["hit_joint"])
+            totals["agree"] += ours["hit_joint"] == bool(row["hit_joint"])
+            totals["same_pred"] += (ours["action_type_pred"], ours["artifact_pred"]) == (row["action_type_pred"], row["artifact_pred"])
+            totals["truncated"] += ntok >= args.max_new
+    n = totals["n"]
+    summary = {"data": str(args.data), "n": int(n), "ours_hit_joint": round(totals["ours_hj"] / n, 4),
+               "theirs_hit_joint": round(totals["theirs_hj"] / n, 4), "hit_agreement": round(totals["agree"] / n, 4),
+               "same_prediction": round(totals["same_pred"] / n, 4), "truncated": int(totals["truncated"]),
+               "engine": args.engine, "model": MODEL}
+    print(json.dumps(summary), flush=True)
+    with args.out.with_suffix(".summary.json").open("w", encoding="utf-8") as fh:
+        json.dump(summary, fh, indent=1)
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    main()
