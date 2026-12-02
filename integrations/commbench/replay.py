@@ -22,7 +22,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from integrations.commbench.scoring import RECEIVER_SYSTEM_PROMPT, score
+from integrations.commbench.scoring import RECEIVER_SYSTEM_PROMPT, score, strip_thinking
 
 MODEL = "Qwen/Qwen3.5-9B"
 
@@ -52,6 +52,23 @@ def load_records(path: Path, dedupe_last: bool, last_n: int | None, history: boo
     return rows
 
 
+def apply_messages(rows: list[dict], path: Path) -> None:
+    """Swap the stored sender message for a new sender's (integrations/commbench/senders.py): one message per
+    instance, or per (instance, step). The local observation and the candidate block stay as stored."""
+    from integrations.commbench.senders import MESSAGE_HEADER, build_receiver_input, split_receiver_input
+
+    table: dict = {}
+    for line in path.open(encoding="utf-8"):
+        item = json.loads(line)
+        table[(item["instance_id"], item.get("step_t"))] = item["message"]
+    for row in rows:
+        assert MESSAGE_HEADER in row["receiver_input"], "--messages needs an MA file as --data"
+        key = (row["instance_id"], row["step_t"])
+        message = table[key] if key in table else table[(row["instance_id"], None)]
+        observation, constraint = split_receiver_input(row["receiver_input"])
+        row["receiver_input"] = build_receiver_input(observation, message, constraint)
+
+
 def messages(row: dict) -> list[dict]:
     return [{"role": "system", "content": RECEIVER_SYSTEM_PROMPT}, *row["_history"],
             {"role": "user", "content": row["receiver_input"]}]
@@ -64,6 +81,39 @@ def generate_vllm(rows: list[dict], max_new: int, max_len: int) -> list[tuple[st
     params = SamplingParams(temperature=0.0, max_tokens=max_new)
     outs = llm.chat([messages(r) for r in rows], params, use_tqdm=True)
     return [(o.outputs[0].text, len(o.outputs[0].token_ids), len(o.prompt_token_ids)) for o in outs]
+
+
+def generate_hf_online(rows: list[dict], max_new: int) -> list[tuple[str, int, int]]:
+    """Their receiver loop for a new sender: one conversation per instance, built from the receiver's own replies
+    (ma_sequential.py: receiver_input[:2000], then the reply without its thinking), steps in order, batch 1."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(MODEL)
+    model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.bfloat16, device_map="cuda:0").eval()
+    by_instance: dict[str, list[int]] = defaultdict(list)
+    for index, row in enumerate(rows):
+        by_instance[row["instance_id"]].append(index)
+    results: list[tuple[str, int, int] | None] = [None] * len(rows)
+    t0, done = time.time(), 0
+    for indices in by_instance.values():
+        turns: list[dict] = []
+        for i in sorted(indices, key=lambda i: rows[i]["step_t"]):
+            rows[i]["_history"] = list(turns)
+            prompt = tok.apply_chat_template(messages(rows[i]), tokenize=False, add_generation_prompt=True)
+            enc = tok(prompt, return_tensors="pt", add_special_tokens=False).to("cuda:0")
+            with torch.inference_mode():
+                gen = model.generate(**enc, max_new_tokens=max_new, do_sample=False, pad_token_id=tok.eos_token_id)
+            ids = gen[0, enc["input_ids"].shape[1] :]
+            text = tok.decode(ids, skip_special_tokens=True)
+            results[i] = (text, len(ids), enc["input_ids"].shape[1])
+            turns += [{"role": "user", "content": rows[i]["receiver_input"][:2000]},
+                      {"role": "assistant", "content": strip_thinking(text).strip()}]
+            done += 1
+            if done % 20 == 0:
+                peak = torch.cuda.max_memory_allocated() / 2**30
+                print(f"{done}/{len(rows)} done, {time.time() - t0:.0f}s, peak {peak:.1f} GiB", flush=True)
+    return results  # type: ignore[return-value]
 
 
 def generate_hf(rows: list[dict], max_new: int, batch: int) -> list[tuple[str, int, int]]:
@@ -108,9 +158,13 @@ def main() -> None:
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--history", action="store_true", help="rebuild the per-instance conversation (their setup)")
     ap.add_argument("--count-only", action="store_true", help="only compare prompt token counts with theirs")
+    ap.add_argument("--messages", type=Path, default=None, help="new sender messages (senders.py) replacing the stored ones")
+    ap.add_argument("--online", action="store_true", help="history from our own replies (needed for a new sender)")
     args = ap.parse_args()
 
-    rows = load_records(args.data, args.dedupe_last, args.last_n, args.history)
+    rows = load_records(args.data, args.dedupe_last, args.last_n, args.history and not args.online)
+    if args.messages:
+        apply_messages(rows, args.messages)
     if args.limit:
         rows = rows[: args.limit]
     print(f"{len(rows)} records from {args.data}", flush=True)
@@ -127,7 +181,12 @@ def main() -> None:
                           "exact": sum(d == 0 for d in diffs), "mean_diff": round(sum(diffs) / len(diffs), 1),
                           "min": min(diffs), "max": max(diffs)}), flush=True)
         return
-    gens = generate_vllm(rows, args.max_new, args.max_len) if args.engine == "vllm" else generate_hf(rows, args.max_new, args.batch)
+    if args.online:
+        gens = generate_hf_online(rows, args.max_new)
+    elif args.engine == "vllm":
+        gens = generate_vllm(rows, args.max_new, args.max_len)
+    else:
+        gens = generate_hf(rows, args.max_new, args.batch)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     totals = defaultdict(float)
@@ -151,8 +210,8 @@ def main() -> None:
     n = totals["n"]
     summary = {"data": str(args.data), "n": int(n), "ours_hit_joint": round(totals["ours_hj"] / n, 4),
                "theirs_hit_joint": round(totals["theirs_hj"] / n, 4), "hit_agreement": round(totals["agree"] / n, 4),
-               "same_prediction": round(totals["same_pred"] / n, 4), "truncated": int(totals["truncated"]), "history": args.history,
-               "prompt_tokens_exact": round(totals["prompt_exact"] / n, 4),
+               "same_prediction": round(totals["same_pred"] / n, 4), "truncated": int(totals["truncated"]), "history": "online" if args.online else args.history,
+               "messages": str(args.messages or ""), "prompt_tokens_exact": round(totals["prompt_exact"] / n, 4),
                "prompt_tokens_mean_absdiff": round(totals["prompt_absdiff"] / n, 1),
                "engine": args.engine, "model": MODEL}
     print(json.dumps(summary), flush=True)
