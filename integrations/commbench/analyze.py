@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 from collections import defaultdict
 from math import comb
 from pathlib import Path
@@ -52,6 +53,35 @@ def compare(a: dict, b: dict, resamples: int = 10000) -> dict:
             "mcnemar": (only_a, only_b), "mcnemar_p": binom_two_sided(min(only_a, only_b), only_a + only_b)}
 
 
+def message_pick(message: str, ranking: list | None) -> str | None:
+    """The artifact a message points to: its top-ranked artifact, or the target_artifact of a JSON message."""
+    if ranking:
+        return ranking[0]
+    match = re.search(r'"target_artifact"\s*:\s*"([^"]*)"', message or "")
+    return match.group(1) if match else None
+
+
+def loss_split(arms: dict, msgs_dir: Path) -> None:
+    """Their loss terms, per step: does the message point to the gold artifact (else: externalization loss), and
+    when it does, does the receiver act on it (else: absorption/closure loss)."""
+    print("\nloss split (steps): message points to gold -> receiver right / wrong;  message does not -> right / wrong")
+    for name, records in arms.items():
+        arm = name.removeprefix("rb_")
+        path = next((p for p in (msgs_dir / f"{arm}.jsonl", msgs_dir / f"repobench_{arm}.jsonl") if p.exists()), None)
+        if path is None:
+            continue
+        table: dict = {}
+        for m in map(json.loads, path.open(encoding="utf-8")):
+            table[(m["instance_id"], m.get("step_t"))] = message_pick(m["message"], m.get("ranking"))
+        counts = defaultdict(int)
+        for key, row in records.items():
+            pick = table.get(key, table.get((key[0], None)))
+            gold = row["gold"][1]
+            counts[(pick == gold, bool(row["hit_joint"]))] += 1
+        print(f"  {name:22s} points to gold {counts[(True, True)]:3d} / {counts[(True, False)]:3d}   "
+              f"does not {counts[(False, True)]:3d} / {counts[(False, False)]:3d}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", type=Path, required=True)
@@ -69,18 +99,21 @@ def main() -> None:
             line += (f"   {c['diff']:+5.1f} [{c['ci'][0]:+5.1f}, {c['ci'][1]:+5.1f}]  {c['tasks'][0]}/{c['tasks'][1]}"
                      f"  p {c['sign_p']:.3f}  {c['mcnemar'][0]}/{c['mcnemar'][1]} p {c['mcnemar_p']:.3f}")
         print(line)
+    if args.msgs is not None:
+        loss_split(arms, args.msgs)
     if ref is None or args.msgs is None:
         return
     print("\nprobe selector (skip the message when the no-message answer is its top-ranked artifact):")
     for name, records in arms.items():
         arm = name.removeprefix("rb_")
-        path = args.msgs / f"{arm}.jsonl"
-        if not path.exists():
+        path = next((p for p in (args.msgs / f"{arm}.jsonl", args.msgs / f"repobench_{arm}.jsonl") if p.exists()), None)
+        if path is None or name == args.ref:
             continue
-        top = {m["instance_id"]: (m.get("ranking") or [None])[0] for m in map(json.loads, path.open(encoding="utf-8"))}
+        top = {(m["instance_id"], m.get("step_t")): message_pick(m["message"], m.get("ranking"))
+               for m in map(json.loads, path.open(encoding="utf-8"))}
         chosen, sent = {}, 0
         for key, row in records.items():
-            skip = ref[key]["artifact_pred"] == top.get(key[0])
+            skip = ref[key]["artifact_pred"] == top.get(key, top.get((key[0], None)))
             chosen[key] = ref[key] if skip else row
             sent += not skip
         hj = sum(bool(r["hit_joint"]) for r in chosen.values()) / len(chosen)
