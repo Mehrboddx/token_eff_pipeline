@@ -265,7 +265,12 @@ def gemini_call(client, model: str, messages: list[dict], max_tokens: int) -> di
     return {"text": "", "in": 0, "out": 0, "error": error}
 
 
-def llm(rows_path: Path, model: str, out: Path, price_in: float, price_out: float, cap: float) -> None:
+def llm(rows_path: Path, model: str, out: Path, price_in: float, price_out: float, cap: float,
+        stateless: bool = False) -> None:
+    """Their sender loop: each step's context is the receiver's view at that step (its step number) plus the full
+    context, and the sender keeps one conversation per instance (sender_context[:2000] plus its message).
+    `stateless`: one call per instance at step 0, no history, and that message is sent at every step (like the
+    extractive senders)."""
     from google import genai
 
     rows = json.loads(rows_path.read_text(encoding="utf-8"))
@@ -281,18 +286,18 @@ def llm(rows_path: Path, model: str, out: Path, price_in: float, price_out: floa
     with out.open("a", encoding="utf-8") as handle:
         for index, row in enumerate(rows):
             instance = f"repobench_{index:05d}"
-            first = min(steps[instance], key=lambda r: r["step_t"])
-            observation, constraint = split_receiver_input(first["receiver_input"])
-            observation = observation.replace("[Your local observation]\n", "[The receiver's local observation]\n", 1)
-            # ma_sequential.py: the candidate block is appended to the sender context too.
-            sender_context = context_text(row, observation) + constraint
             history: list[dict] = []
-            for record in sorted(steps[instance], key=lambda r: r["step_t"]):
-                step_context = sender_context  # the sender's view does not change between steps here
+            records = sorted(steps[instance], key=lambda r: r["step_t"])
+            for record in records[:1] if stateless else records:
+                step = None if stateless else record["step_t"]
+                observation, constraint = split_receiver_input(record["receiver_input"])
+                observation = observation.replace("[Your local observation]\n", "[The receiver's local observation]\n", 1)
+                # ma_sequential.py: the candidate block is appended to the sender context too.
+                step_context = context_text(row, observation) + constraint
                 user = (f"{step_context}\n\n[Encoding instruction: {CANONICAL_JSON}]\n\n"
                         f"[Budget: Your message must fit in 128 tokens. Be maximally information-dense.]")
-                if (instance, record["step_t"]) in done:
-                    message = done[(instance, record["step_t"])]
+                if (instance, step) in done:
+                    message = done[(instance, step)]
                 else:
                     if spent >= cap:
                         raise SystemExit(f"cost cap ${cap} reached (${spent:.2f})")
@@ -300,7 +305,7 @@ def llm(rows_path: Path, model: str, out: Path, price_in: float, price_out: floa
                                                         *history, {"role": "user", "content": user}], 128)
                     spent += reply["in"] / 1e6 * price_in + reply["out"] / 1e6 * price_out
                     message = reply["text"]
-                    handle.write(json.dumps({"instance_id": instance, "step_t": record["step_t"],
+                    handle.write(json.dumps({"instance_id": instance, "step_t": step,
                                              "message": message[:CHAR_BUDGET], "raw": message,
                                              "truncated": len(message) > CHAR_BUDGET, "in": reply["in"],
                                              "out": reply["out"], "error": reply.get("error", ""),
@@ -327,13 +332,14 @@ def main() -> None:
     p.add_argument("--price-in", type=float, default=0.30, help="$ per million input tokens")
     p.add_argument("--price-out", type=float, default=2.50, help="$ per million output tokens")
     p.add_argument("--cap", type=float, default=3.0, help="stop when this run's estimated cost reaches it ($)")
+    p.add_argument("--stateless", action="store_true", help="one message per instance, no sender history")
     args = parser.parse_args()
     if args.cmd == "rows":
         fetch_rows(args.out)
     elif args.cmd == "extractive":
         extractive(args.rows, args.arms.split(","), args.out_dir)
     else:
-        llm(args.rows, args.model, args.out, args.price_in, args.price_out, args.cap)
+        llm(args.rows, args.model, args.out, args.price_in, args.price_out, args.cap, args.stateless)
 
 
 if __name__ == "__main__":
