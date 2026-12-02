@@ -1,6 +1,8 @@
 #!/bin/bash
-# Follow-up to scripts/commbench_step2.sh: waits until that queue has finished, then runs the extra sender arms
+# Follow-up to scripts/commbench_step2.sh: waits until that queue has finished, then runs the remaining sender arms
 # with the same receiver setup (GPU 1 only, one job at a time, waits while GPU 1 is in use).
+# rb_llm_gemini ran out of GPU memory in the first queue (unclosed thinking kept in the history; fixed in replay.py),
+# and cpc_plain / random_handoff / bm25_handoff are rerun with the fix (they had 1-2 capped replies each).
 #
 #   cp scripts/commbench_step2b.sh queue_out/ && nohup bash queue_out/commbench_step2b.sh > queue_out/commbench_step2b.log 2>&1 &
 cd ~/token_eff_pipeline
@@ -32,6 +34,9 @@ replay() {  # replay <tag> <messages file>
   echo "$(date) done $tag $(tail -1 queue_out/commbench_$tag.out)"
 }
 
-replay rb_llm_gemini data/commbench/senders/repobench_llm_gemini.jsonl
 replay rb_llm_gemini_stateless data/commbench/senders/repobench_llm_gemini_stateless.jsonl
+replay rb_llm_gemini data/commbench/senders/repobench_llm_gemini.jsonl
+replay rb_cpc_plain_v2 "$OUT/msgs/cpc_plain.jsonl"
+replay rb_random_handoff_v2 "$OUT/msgs/random_handoff.jsonl"
+replay rb_bm25_handoff_v2 "$OUT/msgs/bm25_handoff.jsonl"
 echo "$(date) ALL DONE"

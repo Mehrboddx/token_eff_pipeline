@@ -107,8 +107,12 @@ def generate_hf_online(rows: list[dict], max_new: int) -> list[tuple[str, int, i
             ids = gen[0, enc["input_ids"].shape[1] :]
             text = tok.decode(ids, skip_special_tokens=True)
             results[i] = (text, len(ids), enc["input_ids"].shape[1])
+            # The visible reply, as their engine's reasoning parser returns it: the text after </think>, and nothing
+            # when the thinking never closed (hit max_new). Keeping unclosed thinking would put up to 4,096 tokens
+            # into every later prompt of the instance (and ran out of GPU memory on one arm).
+            visible = strip_thinking(text) if "</think>" in text else ""
             turns += [{"role": "user", "content": rows[i]["receiver_input"][:2000]},
-                      {"role": "assistant", "content": strip_thinking(text).strip()}]
+                      {"role": "assistant", "content": visible}]
             done += 1
             if done % 20 == 0:
                 peak = torch.cuda.max_memory_allocated() / 2**30
