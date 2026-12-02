@@ -31,14 +31,21 @@ rebuilds the conversation from the stored inputs and replies. The rebuilt prompt
 | ContextBench RO | 0.633 | 0.469 | 0.619 | 96.9% | -1.5 [-2.7, -0.2] |
 | ContextBench MA (80B) | 0.775 | 0.773 | 0.775 | 99.2% | 0.0 |
 | RepoBench RO | 0.642 | - | 0.675 | 92.1% | +3.3 [+0.4, +7.3] |
-| RepoBench MA (80B) | 0.833 | - | (not run yet) | | |
+| RepoBench MA (80B) | 0.833 | - | 0.829 | 99.2% | -0.4 [-1.0, 0.0] |
 
 - Without the history, RO loses 16 points, while MA barely moves (the message fixes the answer).
 - The remaining gaps (a few points, with opposite signs on the two benchmarks, mostly from two tasks on RepoBench) are
   engine-level: even on identical step-0 prompts, 10 of 24 RO predictions differ, mostly through invalid JSON
   (`"rationale": The ...`), which their outputs show too, though less often. flash-linear-attention kernels did not change this.
-- ContextBench message gain (MA - RO): ours +15.6 [-4.6, +35.4], theirs +14.2 [-6.2, +34.0]. The gain replicates,
-  but with 24 tasks its task-level 95% CI includes 0 in their own data as well.
+- Message gain (MA - RO), 95% bootstrap CI over the 24 tasks, plus a sign test on tasks (MA better / worse):
+
+  | | ours | theirs |
+  |---|---|---|
+  | ContextBench | +15.6 [-4.6, +35.4]; 15/2 tasks, p 0.002 | +14.2 [-6.2, +34.0]; 10/2, p 0.039 |
+  | RepoBench | +15.4 [-6.5, +37.1]; 10/4, p 0.18 | +19.2 [-3.5, +41.9]; 12/5, p 0.14 |
+
+  The gain replicates in size, but with 24 tasks of 20 near-identical steps, the mean-gain CI includes 0 in their own
+  data on both benchmarks, and on RepoBench the per-task sign test is not significant either.
 
 ```
 python -m integrations.commbench.replay --data data/commbench/contextbench/qwen-receiver-only.jsonl \
