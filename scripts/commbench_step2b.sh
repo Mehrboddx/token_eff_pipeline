@@ -36,6 +36,17 @@ replay() {  # replay <tag> <messages file>
 
 replay rb_llm_gemini_stateless data/commbench/senders/repobench_llm_gemini_stateless.jsonl
 replay rb_llm_gemini data/commbench/senders/repobench_llm_gemini.jsonl
+# Hybrid sender (CPC + Provence + BM25), added after bm25_handoff beat cpc_handoff.
+if [ ! -s "$OUT/msgs/hybrid_handoff.jsonl" ]; then
+  wait_gpu hybrid_senders
+  echo "$(date) start hybrid_senders"
+  docker run --rm --name commbench_hybrid_senders --gpus '"device=1"' -v "$PWD/logs:/app/logs" \
+    -v "$PWD/data/commbench:/app/data/commbench:ro" -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
+    -e HF_TOKEN --entrypoint python longmemeval-eval -m integrations.commbench.senders extractive \
+    --rows "$OUT/repobench_rows.json" --arms hybrid_handoff --out-dir "$OUT/msgs" \
+    > queue_out/commbench_hybrid_senders.out 2>&1 && echo "$(date) done hybrid_senders" || echo "$(date) FAIL hybrid_senders"
+fi
+replay rb_hybrid_handoff "$OUT/msgs/hybrid_handoff.jsonl"
 replay rb_cpc_plain_v2 "$OUT/msgs/cpc_plain.jsonl"
 replay rb_random_handoff_v2 "$OUT/msgs/random_handoff.jsonl"
 replay rb_bm25_handoff_v2 "$OUT/msgs/bm25_handoff.jsonl"

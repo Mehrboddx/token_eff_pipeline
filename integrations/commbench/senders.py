@@ -196,6 +196,9 @@ class Scorers:
             return fuse_scores(self.bm25.score_units(units, queries), SelectionConfig())
         primary = self.tokenwise.model.score_units(units, queries)
         secondary = self.tokenwise.secondary.score_units(units, queries)
+        if kind == "cpc_bm25":  # hybrid: BM25 at weight 0.5 (fixed before its result was seen), then Provence
+            hybrid = SelectionConfig(provence_weight=0.25, lexical_weight=0.5)
+            return fuse_scores(primary, hybrid, self.bm25.score_units(units, queries), secondary)
         return fuse_scores(primary, self.selection, None, secondary)
 
 
@@ -204,13 +207,15 @@ ARMS = {  # arm -> (scorer, queries include the sender's latest state, render)
     "cpc_handoff": ("cpc", True, "handoff"),
     "bm25_handoff": ("bm25", True, "handoff"),
     "random_handoff": ("random", True, "handoff"),
+    # Added after bm25_handoff beat cpc_handoff on this code benchmark: CPC + Provence + BM25 fused.
+    "hybrid_handoff": ("cpc_bm25", True, "handoff"),
 }
 
 
 def extractive(rows_path: Path, arms: list[str], out_dir: Path) -> None:
     rows = json.loads(rows_path.read_text(encoding="utf-8"))
     records = first_steps()
-    scorers = Scorers(need_cpc=any(ARMS[arm][0] == "cpc" for arm in arms))
+    scorers = Scorers(need_cpc=any(ARMS[arm][0].startswith("cpc") for arm in arms))
     out_dir.mkdir(parents=True, exist_ok=True)
     handles = {arm: (out_dir / f"{arm}.jsonl").open("w", encoding="utf-8") for arm in arms}
     for index, row in enumerate(rows):
