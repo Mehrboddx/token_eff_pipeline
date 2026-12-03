@@ -5,6 +5,7 @@ the question and that message.
 
 Senders (condition names in the answers file):
     h_full        reads the whole trajectory (as the reader's `full`, cut at 700k tokens)
+    h_full_batch  reads the whole trajectory once per episode and writes a message for each of its questions
     h_act_cpc     reads the saved 4k act_cpc context (action log + CPC-selected observation lines)
     h_act_random  reads the saved 4k act_random context (same layout, random observation lines)
     h_actions     reads the saved action-log context
@@ -30,7 +31,8 @@ from integrations.amabench.contexts import step_block, truncate
 from integrations.amabench.data import _encoding, count_tokens, sample
 from integrations.hscbench.llm import complete
 
-SENDERS = {"h_full": "full", "h_act_cpc": "act_cpc", "h_act_random": "act_random", "h_actions": "actions"}
+SENDERS = {"h_full": "full", "h_full_batch": "full", "h_act_cpc": "act_cpc", "h_act_random": "act_random",
+           "h_actions": "actions"}
 
 SENDER = """You are the SENDER agent in a two-agent system.
 You can see the agent trajectory below. The RECEIVER agent cannot: it sees only the task description,
@@ -51,6 +53,27 @@ values, names or states from the trajectory. No preamble.
 
 Message:"""
 PARTIAL = " (only some steps and lines are shown)"
+
+# h_full_batch: the sender reads the whole trajectory once per episode and writes one message per question,
+# as the reference long-context method answers all of an episode's questions in one call.
+SENDER_BATCH = """You are the SENDER agent in a two-agent system.
+You can see the agent trajectory below. The RECEIVER agent cannot: for each question it sees only the task
+description, that question and YOUR message for it, and must answer from them.
+
+For each question, write a separate message of at most {budget} tokens that lets the receiver answer correctly.
+State the answer first, as directly as you can. Then give the key evidence: step numbers and exact
+values, names or states from the trajectory. No preamble.
+
+## Task Description
+{task}
+
+## Agent Trajectory
+{context}
+
+## Questions
+{questions}
+## Format
+{slots}"""
 
 RECEIVER = """## Task Description
 {task}
@@ -73,8 +96,14 @@ def cut(text: str, budget: int) -> tuple[str, bool]:
     return (text.strip(), False) if len(ids) <= budget else (_encoding().decode(ids[:budget]).strip(), True)
 
 
+def batch_sender_prompt(episode: dict, context: str, budget: int) -> str:
+    questions = "\n".join(f"Question {i}: {qa['question']}\n" for i, qa in enumerate(episode["qa_pairs"], 1))
+    slots = "\n".join(f"Message[{i}]: [message for question {i}]" for i in range(1, len(episode["qa_pairs"]) + 1))
+    return SENDER_BATCH.format(budget=budget, task=episode["task"], context=context, questions=questions, slots=slots)
+
+
 def sender_context(episode: dict, condition: str, contexts: dict, question_uuid: str) -> str | None:
-    if condition == "h_full":
+    if condition in ("h_full", "h_full_batch"):
         return truncate("\n".join(step_block(step) for step in episode["trajectory"]), FULL_LIMIT)
     row = contexts.get((question_uuid, SENDERS[condition]))
     return row["text"] if row else None
@@ -131,6 +160,27 @@ def main():
             if (qa["question_uuid"], c, args.receiver) not in done]
     print(f"{len(episodes)} episodes, {len(wanted)} questions, {len(jobs)} jobs, B = {args.budget}", flush=True)
     lock = threading.Lock()
+    batches, batch_locks = {}, {}
+
+    def batch_messages(episode: dict, context: str, question_uuid: str) -> dict:
+        """One sender call per episode (made once, shared by its questions): this question's message,
+        and the call's tokens split evenly over the episode's questions."""
+        key = episode["episode_id"]
+        with lock:
+            episode_lock = batch_locks.setdefault(key, threading.Lock())
+        with episode_lock:
+            if key not in batches or batches[key]["error"]:
+                count = len(episode["qa_pairs"])
+                result = complete(args.sender, [{"role": "user", "content": batch_sender_prompt(episode, context, args.budget)}],
+                                  max_tokens=count * 4 * args.budget, reasoning_effort=args.reasoning or None)
+                texts = parse_answers(result["text"].replace("Message[", "Answer["), count)
+                batches[key] = {**result, "messages": dict(zip((qa["question_uuid"] for qa in episode["qa_pairs"]), texts)),
+                                "count": count}
+            batch = batches[key]
+        share = lambda field: batch[field] / batch["count"]
+        error = batch["error"] or ("" if batch["messages"].get(question_uuid) else "no message for this question")
+        return {"text": batch["messages"].get(question_uuid, ""), "error": error, "prompt_tokens": share("prompt_tokens"),
+                "cached_tokens": share("cached_tokens"), "completion_tokens": share("completion_tokens")}
 
     def run(job):
         episode, qa, condition = job
@@ -144,10 +194,13 @@ def main():
             if context is None:
                 row["error"] = f"no saved {SENDERS[condition]} context"
                 return row
-            prompt = SENDER.format(budget=args.budget, task=episode["task"], context=context, question=qa["question"],
-                                   note="" if condition == "h_full" else PARTIAL)
-            sent = complete(args.sender, [{"role": "user", "content": prompt}], max_tokens=4 * args.budget,
-                            reasoning_effort=args.reasoning or None)
+            if condition == "h_full_batch":
+                sent = batch_messages(episode, context, qa["question_uuid"])
+            else:
+                prompt = SENDER.format(budget=args.budget, task=episode["task"], context=context,
+                                       question=qa["question"], note="" if condition == "h_full" else PARTIAL)
+                sent = complete(args.sender, [{"role": "user", "content": prompt}], max_tokens=4 * args.budget,
+                                reasoning_effort=args.reasoning or None)
             if sent["error"]:
                 row["error"] = "sender: " + sent["error"]
                 return row
