@@ -9,6 +9,7 @@
 #   scripts/amabench.sh data [--per-domain N]  # -> $RUN_DIR/episodes.jsonl
 #   scripts/amabench.sh contexts [args]        # needs the compressor service; -> contexts.jsonl
 #   scripts/amabench.sh answer [args]          # -> answers.jsonl
+#   scripts/amabench.sh handoff [args]         # sender -> receiver messages; -> handoff_answers.jsonl
 #   scripts/amabench.sh judge [args]           # -> judged.jsonl
 #   scripts/amabench.sh score [args]
 #
@@ -52,6 +53,10 @@ case "${1:-}" in
     shift; runner "$VENV/bin/python" -m integrations.amabench.answer --episodes "$R/episodes.jsonl" \
       --contexts "$R/contexts.jsonl" --out "$R/answers.jsonl" "$@"
     ;;
+  handoff)  # sender message (B tokens) -> receiver without the trajectory; needs contexts.jsonl
+    shift; runner "$VENV/bin/python" -m integrations.amabench.handoff --episodes "$R/episodes.jsonl" \
+      --contexts "$R/contexts.jsonl" --out "$R/handoff_answers.jsonl" "$@"
+    ;;
   judge)
     shift; runner "$VENV/bin/python" -m integrations.amabench.judge --episodes "$R/episodes.jsonl" \
       --answers "$R/answers.jsonl" --out "$R/judged.jsonl" "$@"
@@ -61,6 +66,6 @@ case "${1:-}" in
       --contexts "$R/contexts.jsonl" --judged "$R/judged.jsonl" "$@"
     ;;
   *)
-    sed -n '2,15p' "$0"; exit 1
+    sed -n '2,16p' "$0"; exit 1
     ;;
 esac

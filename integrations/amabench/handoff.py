@@ -1,0 +1,175 @@
+"""AMA-Bench as a sender -> receiver handoff, after Xie et al. (NeurIPS 2026, "Bayes-Sufficient
+Compression Is Not Enough"): a sender reads the trajectory (or an excerpt of it) and writes a message
+of at most B tokens; a receiver that never sees the trajectory answers the question from the task,
+the question and that message.
+
+Senders (condition names in the answers file):
+    h_full        reads the whole trajectory (as the reader's `full`, cut at 700k tokens)
+    h_act_cpc     reads the saved 4k act_cpc context (action log + CPC-selected observation lines)
+    h_act_random  reads the saved 4k act_random context (same layout, random observation lines)
+    h_actions     reads the saved action-log context
+    ro            no sender: the receiver answers from the task and question alone
+
+The sender prompt follows theirs: the receiver sees only the message, so the message states the
+answer first, then the evidence. Messages are cut to B cl100k tokens (their enforcer cuts too).
+Rows go to an answers file in the format of answer.py, so judge.py and score.py read them.
+
+    python -m integrations.amabench.handoff --episodes logs_ama/episodes.jsonl \
+        --contexts logs_ama/contexts.jsonl --only logs_ama/pilot_episodes.jsonl --per-domain 1 \
+        --out logs_ama/handoff_answers.jsonl
+"""
+
+import argparse
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from integrations.amabench.answer import FULL_LIMIT, parse_answers
+from integrations.amabench.contexts import step_block, truncate
+from integrations.amabench.data import _encoding, count_tokens, sample
+from integrations.hscbench.llm import complete
+
+SENDERS = {"h_full": "full", "h_act_cpc": "act_cpc", "h_act_random": "act_random", "h_actions": "actions"}
+
+SENDER = """You are the SENDER agent in a two-agent system.
+You can see the agent trajectory below. The RECEIVER agent cannot: it sees only the task description,
+the question and YOUR message, and must answer the question from them.
+
+Write a message of at most {budget} tokens that lets the receiver answer correctly.
+State the answer first, as directly as you can. Then give the key evidence: step numbers and exact
+values, names or states from the trajectory. No preamble.
+
+## Task Description
+{task}
+
+## Agent Trajectory{note}
+{context}
+
+## Question
+{question}
+
+Message:"""
+PARTIAL = " (only some steps and lines are shown)"
+
+RECEIVER = """## Task Description
+{task}
+
+## Agent Trajectory
+The trajectory is not available to you.{message}
+
+## Questions
+Question 1: {question}
+
+## Instructions
+Provide a direct and concise answer.
+
+Answer[1]: [your answer here]"""
+MESSAGE = "\n\n## Message from the sender (an agent that has read the trajectory)\n{message}"
+
+
+def cut(text: str, budget: int) -> tuple[str, bool]:
+    ids = _encoding().encode(text or "", disallowed_special=())
+    return (text.strip(), False) if len(ids) <= budget else (_encoding().decode(ids[:budget]).strip(), True)
+
+
+def sender_context(episode: dict, condition: str, contexts: dict, question_uuid: str) -> str | None:
+    if condition == "h_full":
+        return truncate("\n".join(step_block(step) for step in episode["trajectory"]), FULL_LIMIT)
+    row = contexts.get((question_uuid, SENDERS[condition]))
+    return row["text"] if row else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--episodes", default="logs_ama/episodes.jsonl")
+    parser.add_argument("--contexts", default="logs_ama/contexts.jsonl")
+    parser.add_argument("--only", help="a jsonl of episodes to draw from (e.g. the pilot episodes)")
+    parser.add_argument("--per-domain", type=int, default=0, help="episodes per domain (0: all)")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--out", default="logs_ama/handoff_answers.jsonl")
+    parser.add_argument("--messages", default=None, help="sender messages (default: <out> with _messages)")
+    parser.add_argument("--conditions", default="ro," + ",".join(SENDERS))
+    parser.add_argument("--budget", type=int, default=128, help="message budget B (cl100k tokens)")
+    parser.add_argument("--sender", default="vertex_ai/gemini-3.5-flash-lite")
+    parser.add_argument("--receiver", default="vertex_ai/gemini-3.5-flash-lite")
+    parser.add_argument("--reasoning", default="minimal")
+    parser.add_argument("--workers", type=int, default=8)
+    args = parser.parse_args()
+
+    episodes = [json.loads(line) for line in Path(args.episodes).open(encoding="utf-8")]
+    if args.only:
+        keep = {json.loads(line)["episode_id"] for line in Path(args.only).open(encoding="utf-8")}
+        episodes = [e for e in episodes if e["episode_id"] in keep]
+    if args.per_domain:
+        episodes = sample(episodes, args.per_domain, args.seed)
+    wanted = {qa["question_uuid"] for e in episodes for qa in e["qa_pairs"]}
+    conditions = args.conditions.split(",")
+    contexts = {}
+    if Path(args.contexts).exists():
+        needed = {SENDERS[c] for c in conditions if c in SENDERS and c != "h_full"}
+        with Path(args.contexts).open(encoding="utf-8") as source:
+            for line in source:
+                row = json.loads(line)
+                if row["question_uuid"] in wanted and row["condition"] in needed and not row["error"]:
+                    contexts[(row["question_uuid"], row["condition"])] = row
+
+    out = Path(args.out)
+    messages_path = Path(args.messages or str(out).replace(".jsonl", "_messages.jsonl"))
+    done = set()
+    if out.exists():
+        done = {(r["question_uuid"], r["condition"], r["reader"]) for r in map(json.loads, out.open(encoding="utf-8"))
+                if not r["error"]}
+    jobs = [(e, qa, c) for e in episodes for qa in e["qa_pairs"] for c in conditions
+            if (qa["question_uuid"], c, args.receiver) not in done]
+    print(f"{len(episodes)} episodes, {len(wanted)} questions, {len(jobs)} jobs, B = {args.budget}", flush=True)
+    lock = threading.Lock()
+
+    def run(job):
+        episode, qa, condition = job
+        row = {"episode_id": episode["episode_id"], "question_uuid": qa["question_uuid"], "condition": condition,
+               "reader": args.receiver, "answer": "", "raw": "", "prompt_tokens": 0, "completion_tokens": 0,
+               "sender_prompt_tokens": 0, "message_tokens": 0, "error": ""}
+        block = ""
+        if condition != "ro":
+            context = sender_context(episode, condition, contexts, qa["question_uuid"])
+            if context is None:
+                row["error"] = f"no saved {SENDERS[condition]} context"
+                return row
+            prompt = SENDER.format(budget=args.budget, task=episode["task"], context=context, question=qa["question"],
+                                   note="" if condition == "h_full" else PARTIAL)
+            sent = complete(args.sender, [{"role": "user", "content": prompt}], max_tokens=4 * args.budget,
+                            reasoning_effort=args.reasoning or None)
+            if sent["error"]:
+                row["error"] = "sender: " + sent["error"]
+                return row
+            message, was_cut = cut(sent["text"], args.budget)
+            row.update(sender_prompt_tokens=sent["prompt_tokens"], message_tokens=count_tokens(message))
+            with lock, messages_path.open("a", encoding="utf-8") as sink:
+                sink.write(json.dumps({"question_uuid": qa["question_uuid"], "condition": condition,
+                                       "sender": args.sender, "budget": args.budget, "message": message,
+                                       "cut": was_cut, "prompt_tokens": sent["prompt_tokens"],
+                                       "completion_tokens": sent["completion_tokens"]}, ensure_ascii=False) + "\n")
+            block = MESSAGE.format(message=message)
+        prompt = RECEIVER.format(task=episode["task"], message=block, question=qa["question"])
+        result = complete(args.receiver, [{"role": "user", "content": prompt}], max_tokens=1024,
+                          reasoning_effort=args.reasoning or None)
+        row.update(answer=parse_answers(result["text"], 1)[0], raw=result["text"][:6000],
+                   prompt_tokens=result["prompt_tokens"], completion_tokens=result["completion_tokens"],
+                   error="receiver: " + result["error"] if result["error"] else "")
+        return row
+
+    def write(row):
+        with lock, out.open("a", encoding="utf-8") as sink:
+            sink.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    with ThreadPoolExecutor(args.workers) as pool:
+        for count, row in enumerate(pool.map(run, jobs), 1):
+            write(row)
+            if count % 25 == 0 or row["error"]:
+                print(f"[{count}/{len(jobs)}] {row['condition']} {'ERROR ' + row['error'] if row['error'] else 'ok'}",
+                      flush=True)
+
+
+if __name__ == "__main__":
+    main()

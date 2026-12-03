@@ -15,9 +15,12 @@ from pathlib import Path
 
 from integrations.hscbench.score import bootstrap
 
-ORDER = ["trunc", "actions", "bm25", "random", "cpc", "act_random", "act_cpc", "full"]
+ORDER = ["trunc", "actions", "bm25", "random", "cpc", "act_random", "act_cpc", "full",
+         "ro", "h_actions", "h_act_random", "h_act_cpc", "h_full"]  # ro, h_*: handoff.py (sender message -> receiver)
 PAIRS = [("act_cpc", "actions"), ("act_cpc", "act_random"), ("act_cpc", "cpc"), ("act_cpc", "full"), ("act_random", "actions"), ("cpc", "bm25"), ("cpc", "random"), ("cpc", "trunc"), ("cpc", "actions"), ("cpc", "full"),
-         ("bm25", "random"), ("bm25", "full")]
+         ("bm25", "random"), ("bm25", "full"),
+         ("h_act_cpc", "h_act_random"), ("h_act_cpc", "h_actions"), ("h_act_cpc", "h_full"), ("h_full", "full"),
+         ("h_act_cpc", "act_cpc"), ("h_act_cpc", "ro")]
 LONG = 32_000
 
 
@@ -25,7 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--episodes", default="logs_ama/episodes.jsonl")
     parser.add_argument("--contexts", default="logs_ama/contexts.jsonl")
-    parser.add_argument("--judged", default="logs_ama/judged.jsonl")
+    parser.add_argument("--judged", default="logs_ama/judged.jsonl", help="one or more files, comma-separated")
     parser.add_argument("--resamples", type=int, default=20000)
     parser.add_argument("--conditions", help="only these (comma-separated); questions must be judged under each")
     parser.add_argument("--exclude-episodes", help="a jsonl of episodes to leave out (e.g. the pilot, for a held-out score)")
@@ -48,7 +51,8 @@ def main():
                 tokens[(row["question_uuid"], row["condition"])] = row["tokens"]
     scores = defaultdict(dict)  # (reader, condition) -> question -> score
     unparsed = defaultdict(int)
-    for row in map(json.loads, Path(args.judged).open(encoding="utf-8")):
+    rows = [json.loads(line) for path in args.judged.split(",") for line in Path(path).open(encoding="utf-8")]
+    for row in rows:
         if not row["error"] and row["question_uuid"] in meta and (wanted is None or row["condition"] in wanted):
             scores[(row["reader"], row["condition"])][row["question_uuid"]] = row["score"]
             unparsed[(row["reader"], row["condition"])] += not row["parsed"]
@@ -65,8 +69,8 @@ def main():
                 by_episode[meta[q]["episode"]].append(scores[(reader, condition)][q])
             mean, low, high = bootstrap(by_episode, args.resamples)
             kept = sorted(tokens[(q, condition)] for q in common if (q, condition) in tokens) \
-                or sorted(meta[q]["full_tokens"] for q in common)
-            print(f"   {condition:9s} {mean:.3f} [{low:.3f}, {high:.3f}]     {kept[len(kept) // 2]:>18d}  "
+                or (sorted(meta[q]["full_tokens"] for q in common) if condition == "full" else [-1])
+            print(f"   {condition:12s} {mean:.3f} [{low:.3f}, {high:.3f}]  {kept[len(kept) // 2]:>18d}  "
                   f"{unparsed[(reader, condition)]}")
         for a, b in PAIRS:
             if a in conditions and b in conditions:
