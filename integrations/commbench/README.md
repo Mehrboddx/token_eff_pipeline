@@ -51,3 +51,97 @@ rebuilds the conversation from the stored inputs and replies. The rebuilt prompt
 python -m integrations.commbench.replay --data data/commbench/contextbench/qwen-receiver-only.jsonl \
     --out logs/commbench/contextbench_ro.jsonl --engine vllm
 ```
+
+## Step 2: new senders into their receiver (RepoBench, 2026-12-02)
+
+`senders.py` rebuilds the sender's full context C, `replay.py --online --messages` runs their receiver on each new
+sender's messages, `analyze.py` compares the arms, and `scripts/commbench_step2.sh` / `commbench_step2b.sh` are the
+GPU-1 queues.
+
+**C.** RepoBench's 24 instances are rows 0-23 of `tianyang/repobench_python_v1.1` (split `cross_file_first`); the
+repository, target file and gold snippet path match on all 24. Their 80B sender's messages quote the next line and
+the snippets' code, so C is the row: imports, every cross-file snippet with its path, the current file and the next
+line. The receiver's view, its prompt, the candidate list and the 448-character message limit (their B = 128 at 3.5
+characters per token) are unchanged.
+
+**Receiver loop.** A new sender has no stored receiver replies, so `--online` builds the conversation from the
+receiver's own replies (their `receiver_history`: input[:2000] plus the visible reply), steps in order. The two
+baselines were rerun the same way: receiver-only online 0.667 (0.675 with their stored history), 80B online 0.831
+(0.829).
+
+**Senders** (all at most 448 characters):
+
+| arm | what is sent |
+|---|---|
+| `cpc_plain` | our system as it is: CPC + Provence fusion (W 0.25) ranks the lines of C against the receiver's view; the top lines in their original order |
+| `cpc_handoff` | our version for an agent pipeline, following the paper: the query is the receiver's pending decision (its view) plus the sender's latest state (the last entry of C); every kept line is labelled with the artifact it came from; the message opens with the candidate artifacts ranked by their best line's score (decision first) |
+| `bm25_handoff` | the same, BM25 ranking |
+| `random_handoff` | the same, random ranking (format without selection) |
+| `hybrid_handoff` | the same, CPC + Provence + BM25 (BM25 weight 0.5, fixed before its result was seen); added after BM25 beat CPC |
+| `llm_gemini` | their sender prompt and loop (canonical JSON, per-instance sender history), Gemini 2.5 Flash instead of their Qwen3-Next-80B |
+| `llm_gemini_stateless` | the same prompt, one message per instance, no sender history |
+
+**Results** (hit_joint over 480 steps; difference from receiver-only online, 95% bootstrap CI over the 24 tasks,
+tasks better/worse):
+
+| arm | hit_joint | vs receiver-only |
+|---|---|---|
+| receiver-only (online) | 0.667 | |
+| their 80B sender (stored messages, online) | 0.831 | +16.5 [-6.7, +39.0], 11/4 |
+| `cpc_plain` | 0.556 | -11.0 [-30.8, +8.8], 7/9 |
+| `cpc_handoff` | 0.781 | +11.5 [-15.6, +38.1], 11/7 |
+| `bm25_handoff` | 0.881 | +21.5 [+2.9, +41.0], 10/3 |
+| `random_handoff` (rerun with the history fix) | 0.481 | -18.5 [-44.8, +7.7], 8/11 |
+| `hybrid_handoff` | 0.838 | +17.1 [-5.8, +39.2], 11/4 |
+| `llm_gemini` (their loop, with sender history) | 0.646 | -2.1 [-24.4, +21.0], 8/12 |
+| `llm_gemini_stateless` | 0.958 | +29.2 [+13.7, +46.5], 11/1 |
+
+Paired comparisons (same statistics):
+
+| comparison | difference | tasks better/worse, sign p |
+|---|---|---|
+| `cpc_handoff` - `cpc_plain` (the handoff design) | +22.5 [-0.6, +44.8] | 11/4, p 0.12 |
+| `cpc_handoff` - `random_handoff` (CPC's selection) | +30.0 [+4.6, +54.0] | 12/3, p 0.04 |
+| `cpc_handoff` - their 80B sender | -5.0 [-22.1, +11.9] | 5/7, p 0.77 |
+| `hybrid_handoff` - `cpc_handoff` | +5.6 [-7.7, +20.0] | 5/2, p 0.45 |
+| `hybrid_handoff` - their 80B sender | +0.6 [-15.4, +16.2] | 7/4, p 0.55 |
+| `bm25_handoff` - `cpc_handoff` | +10.0 [-9.6, +29.6] | 7/3, p 0.34 |
+| `bm25_handoff` - their 80B sender | +5.0 [-8.3, +19.0] | 7/3, p 0.34 |
+| `llm_gemini_stateless` - their 80B sender | +12.7 [+1.7, +26.2] | 7/1, p 0.07 |
+| `llm_gemini_stateless` - `llm_gemini` (sender history) | +31.2 [+15.8, +47.7] | 15/0, p < 0.001 |
+
+The candidate artifact each handoff ranking puts first is the gold one on 19/24 tasks (CPC), 22/24 (hybrid), 23/24
+(BM25) and 14/24 (random); `cpc_plain` never keeps the next line or names the gold path.
+
+**Their loss terms** (steps; `analyze.py` loss split): when the message points to the gold artifact, the receiver acts
+on it 399/402 times for their 80B JSON decision and 460/460 for stateless Gemini, but 419/460 (BM25), 378/440
+(hybrid), 334/380 (CPC) and 183/280 (random) for the extractive handoffs. So the extractive messages lose on both
+terms: externalization (a wrong artifact ranked first on some tasks) and absorption (a ranked list with quoted lines is
+followed less reliably than a stated decision, and less still when the quoted lines are not the relevant ones).
+
+**Probe selector** (their gain - tax rule, simplified: one no-message receiver probe, and the message is sent only
+when the probe's answer differs from the artifact the message points to): `cpc_handoff` 0.863 (message on 239/480
+steps), `hybrid_handoff` 0.919 (194), `bm25_handoff` 0.908 (180), their 80B sender 0.835 (218). These combine records
+from the receiver-only and message runs, so the receiver's conversation is not the one it would have had: an
+estimate, not a run.
+
+**Findings**
+
+1. Their point holds for our compressor: sent as it is, the CPC excerpt costs the receiver 11 points. It is
+   relevant to the receiver's view but carries neither the line being written nor the artifact names, so it cannot
+   be turned into an action.
+2. The handoff design fixes that (+22.5 over `cpc_plain` on the same CPC scores), and CPC's selection matters inside
+   it (+30.0 over random lines in the same format): unlike HSC-Bench and MemoryArena, the selection beats random here.
+3. Our sender does not beat theirs. `cpc_handoff` is 5 points below their 80B sender and `hybrid_handoff` equals it
+   (+0.6), both within noise, with no LLM call. On this code benchmark BM25 ranks the artifacts best (the gold file
+   is the one that defines the identifier in the next line), so the hybrid is better than CPC alone and BM25 is
+   better than both; none of these differences is significant over 24 tasks.
+4. A strong LLM sender without sender history is best (0.958). With their per-instance sender history, the same model
+   reads the 20 repeated steps as progress and moves from `read` to `edit` (it names the gold artifact on 22/24 tasks
+   at step 0 and 5/24 by step 19), and falls to 0.646. Their 80B sender drifts the same way on a few tasks.
+
+**Limits.** One benchmark of 24 tasks with 20 near-identical steps each; C is rebuilt, not theirs; Gemini 2.5 Flash
+stands in for their 80B sender; `hybrid_handoff` was added after `bm25_handoff` was seen (its weight was fixed before
+its own result); the selector numbers are estimates. In the first queue, unclosed thinking was kept in the receiver
+history; `--online` now keeps the visible reply only, `random_handoff` was rerun (0.487 before), and the other arms
+had no step after a capped reply. Gemini spend: $2.54 (including two discarded runs).
