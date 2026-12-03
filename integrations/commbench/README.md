@@ -145,3 +145,56 @@ stands in for their 80B sender; `hybrid_handoff` was added after `bm25_handoff` 
 its own result); the selector numbers are estimates. In the first queue, unclosed thinking was kept in the receiver
 history; `--online` now keeps the visible reply only, `random_handoff` was rerun (0.487 before), and the other arms
 had no step after a capped reply. Gemini spend: $2.54 (including two discarded runs).
+
+## Step 3: the same handoff on agent memory (AMA-Bench, 2026-12-03)
+
+AMA-Bench asks questions about long agent trajectories (median about 25k tokens). In `integrations/amabench/handoff.py`,
+a sender reads the trajectory, or a saved 4k excerpt of it from the earlier AMA-Bench run, and writes a message of at
+most B = 128 cl100k tokens per question. The prompt follows theirs: the answer first, then the evidence. A receiver
+that never sees the trajectory then answers from the task, the question and the message.
+
+Both the sender and the receiver are Gemini 3.5 Flash-Lite, and the judge is Gemini 3.6 Flash with the reference prompt,
+as in the earlier AMA-Bench runs.
+
+Senders:
+- `h_act_cpc`: reads the action log plus CPC-selected observation lines (4k).
+- `h_act_random`: the same layout with random observation lines.
+- `h_full_batch`: reads the whole trajectory once per episode and writes one message for each of the 12 questions.
+
+`ro` has no message. The direct-reading rows (`act_cpc`, `full`, ...) are the earlier runs on the same questions.
+
+**Held-out** (36 episodes, 6 per domain, seed 1, never used in design; 432 questions; 95% CI by episode bootstrap;
+`logs_ama/handoff_heldout_score.txt`):
+
+| receiver gets | accuracy | sender input per question |
+|---|---|---|
+| nothing (`ro`) | 0.273 | - |
+| message, sender read random 4k (`h_act_random`) | 0.433 | 5.1k |
+| message, sender read CPC 4k (`h_act_cpc`) | 0.512 [.451, .572] | 5.1k |
+| message, sender read everything once (`h_full_batch`) | 0.579 | 6.4k (whole trajectory / 12) |
+| the CPC 4k excerpt itself (`act_cpc`) | 0.588 | - |
+| the whole trajectory itself (`full`) | 0.632 | - |
+
+Paired differences:
+- `h_act_cpc` - `h_act_random`: +0.079 [+0.025, +0.132]
+- `h_act_cpc` - `h_full_batch`: -0.067 [-0.127, -0.007]
+- `h_act_cpc` - `act_cpc`: -0.076 [-0.120, -0.035]
+- `h_full_batch` - `full`: -0.053 [-0.109, +0.000]
+
+The smoke run on 6 pilot episodes (72 questions) also had a sender that read the whole trajectory for every question
+(`h_full`, 54k tokens per question): 0.514, against 0.556 for `h_act_cpc` and 0.597 for `h_full_batch`. That is too
+few questions to separate them.
+
+**Findings**
+
+1. CPC's selection helps the sender, as it helps a reader: +7.9 points over random lines, the same gap as direct
+   reading (`act_cpc` - `act_random` +7.9 on these questions).
+2. The message costs 5 to 8 points against reading the same input directly. There is no receiver tax to save here,
+   because the receiver is the same model, so this is the paper's externalization loss alone.
+3. A sender that reads the whole trajectory once per episode beats the CPC sender at about the same input per
+   question, because its read is shared by 12 questions. CPC is the cheaper sender only when the full read cannot be
+   shared (one question per trajectory) or does not fit; the smoke result points that way but is not tested.
+
+**Limits.** 36 episodes; one model family for sender, receiver and judge; `h_full` was not run held-out because a full
+read per question would cost about $36 (Vertex reported no prefix-cache hits). AMA-Bench handoff spend: about $5.7;
+with step 2, about $8.2 of the $10 cap.
