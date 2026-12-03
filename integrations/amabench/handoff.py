@@ -85,7 +85,9 @@ def main():
     parser.add_argument("--episodes", default="logs_ama/episodes.jsonl")
     parser.add_argument("--contexts", default="logs_ama/contexts.jsonl")
     parser.add_argument("--only", help="a jsonl of episodes to draw from (e.g. the pilot episodes)")
+    parser.add_argument("--exclude", help="a jsonl of episodes to leave out (e.g. the pilot, for held-out runs)")
     parser.add_argument("--per-domain", type=int, default=0, help="episodes per domain (0: all)")
+    parser.add_argument("--max-episodes", type=int, default=0, help="at most this many episodes (0: all)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default="logs_ama/handoff_answers.jsonl")
     parser.add_argument("--messages", default=None, help="sender messages (default: <out> with _messages)")
@@ -101,8 +103,13 @@ def main():
     if args.only:
         keep = {json.loads(line)["episode_id"] for line in Path(args.only).open(encoding="utf-8")}
         episodes = [e for e in episodes if e["episode_id"] in keep]
+    if args.exclude:
+        drop = {json.loads(line)["episode_id"] for line in Path(args.exclude).open(encoding="utf-8")}
+        episodes = [e for e in episodes if e["episode_id"] not in drop]
     if args.per_domain:
         episodes = sample(episodes, args.per_domain, args.seed)
+    if args.max_episodes:
+        episodes = episodes[:args.max_episodes]
     wanted = {qa["question_uuid"] for e in episodes for qa in e["qa_pairs"]}
     conditions = args.conditions.split(",")
     contexts = {}
@@ -129,7 +136,8 @@ def main():
         episode, qa, condition = job
         row = {"episode_id": episode["episode_id"], "question_uuid": qa["question_uuid"], "condition": condition,
                "reader": args.receiver, "answer": "", "raw": "", "prompt_tokens": 0, "completion_tokens": 0,
-               "sender_prompt_tokens": 0, "message_tokens": 0, "error": ""}
+               "sender_prompt_tokens": 0, "sender_cached_tokens": 0, "sender_completion_tokens": 0,
+               "message_tokens": 0, "error": ""}
         block = ""
         if condition != "ro":
             context = sender_context(episode, condition, contexts, qa["question_uuid"])
@@ -144,11 +152,13 @@ def main():
                 row["error"] = "sender: " + sent["error"]
                 return row
             message, was_cut = cut(sent["text"], args.budget)
-            row.update(sender_prompt_tokens=sent["prompt_tokens"], message_tokens=count_tokens(message))
+            row.update(sender_prompt_tokens=sent["prompt_tokens"], sender_cached_tokens=sent["cached_tokens"],
+                       sender_completion_tokens=sent["completion_tokens"], message_tokens=count_tokens(message))
             with lock, messages_path.open("a", encoding="utf-8") as sink:
                 sink.write(json.dumps({"question_uuid": qa["question_uuid"], "condition": condition,
                                        "sender": args.sender, "budget": args.budget, "message": message,
                                        "cut": was_cut, "prompt_tokens": sent["prompt_tokens"],
+                                       "cached_tokens": sent["cached_tokens"],
                                        "completion_tokens": sent["completion_tokens"]}, ensure_ascii=False) + "\n")
             block = MESSAGE.format(message=message)
         prompt = RECEIVER.format(task=episode["task"], message=block, question=qa["question"])
@@ -163,12 +173,23 @@ def main():
         with lock, out.open("a", encoding="utf-8") as sink:
             sink.write(json.dumps(row, ensure_ascii=False) + "\n")
 
+    # The sender prompt puts the trajectory before the question, so an episode's questions share a long prefix.
+    # The first question of each (episode, sender) runs alone first, so the provider's prefix cache is warm for
+    # the others (Gemini caches repeated prefixes implicitly and bills them at a discount).
+    seen, first, rest = set(), [], []
+    for job in jobs:
+        group = (job[0]["episode_id"], job[2])
+        (rest if group in seen else first).append(job)
+        seen.add(group)
+    count = 0
     with ThreadPoolExecutor(args.workers) as pool:
-        for count, row in enumerate(pool.map(run, jobs), 1):
-            write(row)
-            if count % 25 == 0 or row["error"]:
-                print(f"[{count}/{len(jobs)}] {row['condition']} {'ERROR ' + row['error'] if row['error'] else 'ok'}",
-                      flush=True)
+        for phase in (first, rest):
+            for row in pool.map(run, phase):
+                count += 1
+                write(row)
+                if count % 25 == 0 or row["error"]:
+                    print(f"[{count}/{len(jobs)}] {row['condition']} "
+                          f"{'ERROR ' + row['error'] if row['error'] else 'ok'}", flush=True)
 
 
 if __name__ == "__main__":
