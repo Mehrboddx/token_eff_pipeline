@@ -75,6 +75,21 @@ class TokenWise:
             text = self.model.compress(query=query, token_budget=token_budget, context=render_units(units))
             return CompressionResult(text=text, selected=None, tokens=self.count_tokens(text))
 
+        scorer: Any = self.model if self.model is not None else self._lexical
+        scores = self.unit_scores(query, units, extra_queries)
+        embeddings = None
+        if self.selection.mmr_lambda > 0 and self.selection.mmr_similarity == "semantic":
+            if not hasattr(scorer, "unit_embeddings"):
+                raise ValueError("semantic MMR needs a scorer that provides unit embeddings (use --compressor cpc)")
+            embeddings = scorer.unit_embeddings(units, mmr_pool_ids(units, scores, self.selection))
+        selected_ids = select_units(units, scores, token_budget, self.count_tokens, self.selection, embeddings)
+        selected = [units[index] for index in selected_ids]
+        text = (render_flat if self.selection.flat_output else render_units)(selected)
+        return CompressionResult(text=text, selected=selected, tokens=self.count_tokens(text))
+
+    def unit_scores(self, query: str, units: Sequence[Unit], extra_queries: Sequence[str] = ()) -> list[float]:
+        """The fused score of each unit (higher = keep first), as compress_units ranks them."""
+        units = list(units)
         queries = [query, *dict.fromkeys(q for q in extra_queries if q and q != query)]
         scorer: Any = self.model if self.model is not None else self._lexical
         primary = scorer.score_units(units, queries)
@@ -90,12 +105,4 @@ class TokenWise:
             weight = self.selection.entity_weight
             keyed = zscore(self.entities.scores(units, query, scores))
             scores = [(1 - weight) * a + weight * b for a, b in zip(scores, keyed)]
-        embeddings = None
-        if self.selection.mmr_lambda > 0 and self.selection.mmr_similarity == "semantic":
-            if not hasattr(scorer, "unit_embeddings"):
-                raise ValueError("semantic MMR needs a scorer that provides unit embeddings (use --compressor cpc)")
-            embeddings = scorer.unit_embeddings(units, mmr_pool_ids(units, scores, self.selection))
-        selected_ids = select_units(units, scores, token_budget, self.count_tokens, self.selection, embeddings)
-        selected = [units[index] for index in selected_ids]
-        text = (render_flat if self.selection.flat_output else render_units)(selected)
-        return CompressionResult(text=text, selected=selected, tokens=self.count_tokens(text))
+        return list(scores)

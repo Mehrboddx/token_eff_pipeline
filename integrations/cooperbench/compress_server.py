@@ -12,6 +12,9 @@ agent's own transcript.
        "budget": 6000}                        # tokens (cl100k), or
        "ratio": 0.5, "min_tokens": 150}       # keep ratio of the input, never below min_tokens
     -> {"text": ..., "tokens_in": ..., "tokens_out": ..., "units_in": ..., "units_kept": ..., "ms": ...}
+    POST /score
+      {"entries": [...], "query": "...", "selection": {...}}   # same units as /compress (no dedupe)
+    -> {"units": [{"entry": entry index, "text": ..., "score": fused score}, ...], "ms": ...}
     GET /health
 
 Ablations (same units, budget packing and rendering; only the ranking changes):
@@ -175,6 +178,26 @@ class Compressor:
                 self.tokenwise.selection = saved
         return list(result.selected or [])
 
+    def score(self, request: dict) -> dict:
+        """Every unit's fused score, for callers that pick their own cut (e.g. a fixed share of lines)."""
+        start = time.perf_counter()
+        units = units_with_indents(request.get("entries") or [], self.tokenwise.count_tokens, dedupe=False)[0]
+        overrides = {key: float(value) for key, value in (request.get("selection") or {}).items()
+                     if key in SELECTION_OVERRIDES}
+        scores: list[float] = []
+        if units:
+            with self.lock:
+                saved = self.tokenwise.selection
+                self.tokenwise.selection = dataclasses.replace(saved, **overrides)
+                try:
+                    scores = self.tokenwise.unit_scores(request.get("query") or "", units,
+                                                        request.get("extra_queries") or ())
+                finally:
+                    self.tokenwise.selection = saved
+        return {"units": [{"entry": unit.entry_index, "text": unit.text, "score": float(score)}
+                          for unit, score in zip(units, scores)],
+                "ms": round(1000 * (time.perf_counter() - start), 1)}
+
     def _result(self, text, tokens_in, units, selected, budget, start) -> dict:
         return {
             "text": text,
@@ -201,12 +224,13 @@ def make_handler(compressor: Compressor):
             self._reply(200 if self.path == "/health" else 404, {"ok": self.path == "/health"})
 
         def do_POST(self):
-            if self.path != "/compress":
+            if self.path not in ("/compress", "/score"):
                 self._reply(404, {"error": "unknown path"})
                 return
             try:
                 request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-                self._reply(200, compressor.compress(request))
+                handle = compressor.compress if self.path == "/compress" else compressor.score
+                self._reply(200, handle(request))
             except Exception as error:  # report, keep serving
                 self._reply(500, {"error": f"{type(error).__name__}: {error}"})
 
