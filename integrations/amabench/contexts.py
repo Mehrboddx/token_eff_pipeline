@@ -10,6 +10,8 @@
     act_cpc  the action log (at most half the budget) + CPC-selected observation
              lines in the rest, each under its step
     act_random  the same layout, observation lines ranked at random
+    act_bm25    the same layout, observation lines ranked by BM25 against the question (the service's units,
+                packing and rendering, computed here on the CPU: no service needed)
 
 Excerpts from the service keep each step's own number ([step N, ...]); exact
 repeats are kept, since the same line at two steps can answer different questions.
@@ -30,7 +32,7 @@ from pathlib import Path
 from integrations.amabench.data import _encoding, count_tokens, step_text
 from integrations.hscbench.trajectories import cap_observation
 
-CONDITIONS = ("trunc", "bm25", "actions", "random", "cpc", "act_random", "act_cpc")
+CONDITIONS = ("trunc", "bm25", "actions", "random", "cpc", "act_random", "act_cpc", "act_bm25")
 CUT_MARK = "\n[... middle of the trajectory cut ...]\n"
 
 
@@ -80,6 +82,69 @@ def actions_context(trajectory: list[dict], budget: int) -> str:
     return pack(blocks, list(range(len(blocks) - 1, -1, -1)), budget)
 
 
+def okapi_scores(docs: list[list[str]], query: list[str], k1: float = 1.5, b: float = 0.75,
+                 epsilon: float = 0.25) -> list[float]:
+    """BM25Okapi exactly as rank_bm25 (the reference baseline's library) scores, without the dependency."""
+    import math
+    from collections import Counter
+
+    count = len(docs)
+    average = sum(map(len, docs)) / max(1, count)
+    frequency = Counter(word for doc in docs for word in set(doc))
+    idf = {word: math.log(count - n + 0.5) - math.log(n + 0.5) for word, n in frequency.items()}
+    floor = epsilon * sum(idf.values()) / max(1, len(idf))
+    idf = {word: value if value >= 0 else floor for word, value in idf.items()}
+    query = [word for word in query if word in idf]
+    scores = []
+    for doc in docs:
+        terms = Counter(doc)
+        norm = k1 * (1 - b + b * len(doc) / average) if average else k1
+        scores.append(sum(idf[word] * terms[word] * (k1 + 1) / (terms[word] + norm) for word in query if terms[word]))
+    return scores
+
+
+_UNIT_CACHE: dict = {}  # trajectory text hash -> (units, lowercased word lists); the 12 questions of an episode share it
+_UNIT_LOCK = threading.Lock()
+
+
+def local_compress(payload: dict) -> dict:
+    """The compressor service's /compress for {"selector": "bm25"}: the same units (lines, sentences, short
+    pieces joined), greedy packing and rendering, ranked by BM25 against the query over word tokens (so "m101,"
+    matches "m101"; stronger than the reference baseline's whitespace split). CPU only."""
+    from core.selection import SelectionConfig, select_units
+    from integrations.cooperbench.compress_server import units_with_indents
+    from integrations.cooperbench.render import render_excerpt
+
+    entries, budget = payload["entries"], int(payload["budget"])
+    key = (hash("\n".join(entry.get("text") or "" for entry in entries)), bool(payload.get("dedupe", True)))
+    with _UNIT_LOCK:
+        cached = _UNIT_CACHE.get(key)
+    if cached is None:
+        units = units_with_indents(entries, count_tokens, dedupe=bool(payload.get("dedupe", True)))[0]
+        cached = (units, [re.findall(r"\w+", unit.text.lower()) for unit in units],
+                  sum(count_tokens(entry.get("text") or "") for entry in entries))
+        with _UNIT_LOCK:
+            if len(_UNIT_CACHE) >= 4:
+                _UNIT_CACHE.pop(next(iter(_UNIT_CACHE)))
+            _UNIT_CACHE[key] = cached
+    units, words, tokens_in = cached
+    if tokens_in <= budget or not units:
+        selected = units
+    else:
+        scores = okapi_scores(words, re.findall(r"\w+", (payload.get("query") or "").lower()))
+        selected = [units[index] for index in select_units(units, scores, budget, count_tokens, SelectionConfig())]
+    return {"text": render_excerpt(selected, entries), "units_in": len(units), "units_kept": len(selected), "ms": None}
+
+
+def compress(url: str, payload: dict) -> dict:
+    if payload.get("selector") == "bm25":
+        return local_compress(payload)
+    request = urllib.request.Request(url.rstrip("/") + "/compress", data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=3600) as reply:
+        return json.loads(reply.read())
+
+
 def service_entries(trajectory: list[dict]) -> list[dict]:
     return [{"role": "tool", "label": "action and observation", "step": step.get("turn_idx", 0),
              "text": f"Action: {step.get('action') or ''}\nObservation: {cap_observation(step.get('observation') or '')}"}
@@ -93,10 +158,7 @@ def service_context(trajectory: list[dict], question: str, budget: int, url: str
     asked = budget
     for _ in range(4):
         payload = {"entries": entries, "query": question, "budget": asked, "dedupe": False, **extra}
-        request = urllib.request.Request(url.rstrip("/") + "/compress", data=json.dumps(payload).encode(),
-                                         headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=3600) as reply:
-            result = json.loads(reply.read())
+        result = compress(url, payload)
         tokens = count_tokens(result["text"])
         if tokens <= budget:
             break
@@ -145,10 +207,7 @@ def actions_with_excerpts(trajectory: list[dict], question: str, budget: int, ur
             text = assemble("")
             break
         payload = {"entries": entries, "query": question, "budget": asked, "dedupe": False, **extra}
-        request = urllib.request.Request(url.rstrip("/") + "/compress", data=json.dumps(payload).encode(),
-                                         headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=3600) as reply:
-            result = json.loads(reply.read())
+        result = compress(url, payload)
         text = assemble(result["text"])
         size = count_tokens(text)
         if size <= budget:
@@ -177,6 +236,8 @@ def build(episode: dict, qa: dict, condition: str, budget: int, url: str) -> dic
             row.update(actions_with_excerpts(trajectory, question, budget, url, {}))
         elif condition == "act_random":
             row.update(actions_with_excerpts(trajectory, question, budget, url, {"selector": "random", "seed": 0}))
+        elif condition == "act_bm25":
+            row.update(actions_with_excerpts(trajectory, question, budget, url, {"selector": "bm25"}))
         else:
             raise ValueError(f"unknown condition {condition}")
     except Exception as caught:  # recorded, and retried on the next run
@@ -193,6 +254,7 @@ def main():
     parser.add_argument("--url", default="http://127.0.0.1:8765")
     parser.add_argument("--conditions", default=",".join(CONDITIONS))
     parser.add_argument("--workers", type=int, default=2, help="the service scores one request at a time")
+    parser.add_argument("--exclude", default="", help="episodes file whose episodes are skipped (the pilot)")
     args = parser.parse_args()
 
     out = Path(args.out)
@@ -201,6 +263,9 @@ def main():
         done = {(row["question_uuid"], row["condition"]) for row in map(json.loads, out.open(encoding="utf-8"))
                 if not row["error"]}
     episodes = [json.loads(line) for line in Path(args.episodes).open(encoding="utf-8")]
+    if args.exclude:
+        skip = {json.loads(line)["episode_id"] for line in Path(args.exclude).open(encoding="utf-8")}
+        episodes = [episode for episode in episodes if episode["episode_id"] not in skip]
     # longest trajectories last, so a slow one does not hold up the rest
     jobs = [(episode, qa, condition) for episode in sorted(episodes, key=lambda e: e["full_tokens"])
             for qa in episode["qa_pairs"] for condition in args.conditions.split(",")

@@ -15,10 +15,10 @@ from pathlib import Path
 
 from integrations.hscbench.score import bootstrap
 
-ORDER = ["trunc", "actions", "bm25", "random", "cpc", "act_random", "act_cpc", "full",
+ORDER = ["trunc", "actions", "bm25", "random", "cpc", "act_random", "act_bm25", "act_cpc", "full",
          "ro", "h_actions", "h_act_random", "h_act_cpc", "h_full", "h_full_batch",  # ro, h_*: handoff.py
          "q_cpc", "ev_random", "ev_bm25", "ev_cpc"]  # evidence.py (receiver searches the trajectory)
-PAIRS = [("act_cpc", "actions"), ("act_cpc", "act_random"), ("act_cpc", "cpc"), ("act_cpc", "full"), ("act_random", "actions"), ("cpc", "bm25"), ("cpc", "random"), ("cpc", "trunc"), ("cpc", "actions"), ("cpc", "full"),
+PAIRS = [("act_cpc", "actions"), ("act_cpc", "act_random"), ("act_cpc", "act_bm25"), ("act_bm25", "actions"), ("act_bm25", "act_random"), ("act_cpc", "cpc"), ("act_cpc", "full"), ("act_random", "actions"), ("cpc", "bm25"), ("cpc", "random"), ("cpc", "trunc"), ("cpc", "actions"), ("cpc", "full"),
          ("bm25", "random"), ("bm25", "full"),
          ("h_act_cpc", "h_act_random"), ("h_act_cpc", "h_actions"), ("h_act_cpc", "h_full"), ("h_full", "full"),
          ("h_act_cpc", "act_cpc"), ("h_act_cpc", "ro"), ("h_act_cpc", "h_full_batch"), ("h_full_batch", "full"),
@@ -36,7 +36,7 @@ LONG = 32_000
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--episodes", default="logs_ama/episodes.jsonl")
-    parser.add_argument("--contexts", default="logs_ama/contexts.jsonl")
+    parser.add_argument("--contexts", default="logs_ama/contexts.jsonl", help="one or more files, comma-separated")
     parser.add_argument("--judged", default="logs_ama/judged.jsonl", help="one or more files, comma-separated")
     parser.add_argument("--resamples", type=int, default=20000)
     parser.add_argument("--conditions", help="only these (comma-separated); questions must be judged under each")
@@ -54,8 +54,8 @@ def main():
                                    "full_tokens": e["full_tokens"]}
             for e in episodes.values() for qa in e["qa_pairs"]}
     tokens = {}  # (question, condition) -> context tokens
-    if Path(args.contexts).exists():
-        for row in map(json.loads, Path(args.contexts).open(encoding="utf-8")):
+    for path in filter(Path.exists, map(Path, args.contexts.split(","))):
+        for row in map(json.loads, path.open(encoding="utf-8")):
             if not row["error"]:
                 tokens[(row["question_uuid"], row["condition"])] = row["tokens"]
     scores = defaultdict(dict)  # (reader, condition) -> question -> score
