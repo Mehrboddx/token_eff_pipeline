@@ -20,6 +20,7 @@ local_run() {  # local_run <name> <args...>
     -v "$PWD/logs_ama:/app/logs_ama" -v "$HOME/.cache/huggingface:/hf" \
     -v "$PWD/third_party/hsc-cache/tiktoken:/tiktoken" -e TIKTOKEN_CACHE_DIR=/tiktoken \
     -e HF_HOME=/hf -e HOME=/tmp -e HF_TOKEN -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    -e USER="$(id -un)" -e LOGNAME="$(id -un)" -e TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor -e TRITON_CACHE_DIR=/tmp/triton \
     --entrypoint python longmemeval-eval -m integrations.amabench.local "$@"
 }
 
