@@ -24,7 +24,12 @@ PAIRS = [("act_cpc", "actions"), ("act_cpc", "act_random"), ("act_cpc", "cpc"), 
          ("h_act_cpc", "act_cpc"), ("h_act_cpc", "ro"), ("h_act_cpc", "h_full_batch"), ("h_full_batch", "full"),
          ("h_act_random", "h_full_batch"),
          ("ev_cpc", "ev_random"), ("ev_cpc", "ev_bm25"), ("ev_cpc", "q_cpc"), ("ev_cpc", "act_cpc"), ("ev_cpc", "full"),
-         ("ev_bm25", "bm25"), ("q_cpc", "act_cpc")]
+         ("ev_bm25", "bm25"), ("q_cpc", "act_cpc"),
+         # local.py (Qwen3.5-9B in every role): l_r_* reads, l_s_* sends a message
+         ("l_r_act_cpc", "l_r_full"), ("l_r_act_cpc", "l_r_bm25"), ("l_r_act_cpc", "l_r_trunc"),
+         ("l_r_act_cpc", "l_r_act_random"), ("l_s_act_cpc", "l_s_full"), ("l_s_act_cpc", "l_s_full_batch"),
+         ("l_s_act_cpc", "l_s_bm25"), ("l_s_act_cpc", "l_s_trunc"), ("l_s_act_cpc", "l_s_act_random"),
+         ("l_s_act_cpc", "l_ro"), ("l_s_act_cpc", "l_r_act_cpc")]
 LONG = 32_000
 
 
