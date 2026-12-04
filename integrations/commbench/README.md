@@ -198,3 +198,34 @@ few questions to separate them.
 **Limits.** 36 episodes; one model family for sender, receiver and judge; `h_full` was not run held-out because a full
 read per question would cost about $36 (Vertex reported no prefix-cache hits). AMA-Bench handoff spend: about $5.7;
 with step 2, about $8.2 of the $10 cap.
+
+## Step 4: evidence on demand (AMA-Bench, 2026-12-04)
+
+`integrations/amabench/evidence.py`. Instead of a fixed 4k excerpt chosen without the question, the receiver gets
+the question and the action log and may search the trajectory itself: up to 3 queries of its own, each returning
+1,300 tokens of observation lines picked by CPC (`ev_cpc`), BM25 (`ev_bm25`) or at random (`ev_random`). `q_cpc` is
+one CPC selection made with the question as the query, at the same 3,900 tokens, with no search step. Reader Gemini
+3.5 Flash-Lite, judge Gemini 3.6 Flash, as before.
+
+**Held-out** (12 episodes, 2 per domain, seed 2, trajectories up to 150k tokens; 144 questions;
+`logs_ama/evidence_heldout_score.txt`):
+
+| reader gets | accuracy |
+|---|---|
+| searches through CPC (`ev_cpc`) | 0.285 |
+| searches through BM25 (`ev_bm25`) | 0.312 |
+| searches through random lines (`ev_random`) | 0.319 |
+| one CPC selection with the question (`q_cpc`) | 0.354 |
+| fixed CPC 4k excerpt + action log (`act_cpc`) | 0.521 |
+| whole trajectory (`full`) | 0.493 |
+
+Paired differences: `ev_cpc` - `ev_random` -0.035 [-0.146, +0.069]; `ev_cpc` - `q_cpc` -0.069 [-0.167, +0.028];
+`ev_cpc` - `act_cpc` -0.236 [-0.340, -0.125]; `q_cpc` - `act_cpc` -0.167 [-0.236, -0.083].
+
+**Findings.** A negative result. Letting the reader search is far worse than handing it the fixed excerpt, and which
+selector serves the searches makes no measurable difference. Likely reasons, from the transcripts: the reader usually
+answers after one or two searches, so it sees about 2.6k tokens of evidence instead of 4k; many queries name a step
+or quote an action, and CPC ranks lines by their text, in which the step number does not appear (it is only in the
+header), while BM25 scores whole steps including "Step N"; and `q_cpc` shows the evidence without the action log,
+which `act_cpc` has. CPC's value here is as a static, question-independent summary of the
+trajectory, not as a search engine. Spend about $1.3.
