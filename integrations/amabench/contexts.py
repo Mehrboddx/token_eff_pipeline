@@ -255,6 +255,9 @@ def main():
     parser.add_argument("--conditions", default=",".join(CONDITIONS))
     parser.add_argument("--workers", type=int, default=2, help="the service scores one request at a time")
     parser.add_argument("--exclude", default="", help="episodes file whose episodes are skipped (the pilot)")
+    parser.add_argument("--per-domain", type=int, default=0, help="then sample this many episodes per domain")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--suffix", default="", help="appended to each row's condition, e.g. _8k for a budget sweep")
     args = parser.parse_args()
 
     out = Path(args.out)
@@ -266,14 +269,19 @@ def main():
     if args.exclude:
         skip = {json.loads(line)["episode_id"] for line in Path(args.exclude).open(encoding="utf-8")}
         episodes = [episode for episode in episodes if episode["episode_id"] not in skip]
+    if args.per_domain:
+        from integrations.amabench.data import sample
+
+        episodes = sample(episodes, args.per_domain, args.seed)
     # longest trajectories last, so a slow one does not hold up the rest
     jobs = [(episode, qa, condition) for episode in sorted(episodes, key=lambda e: e["full_tokens"])
             for qa in episode["qa_pairs"] for condition in args.conditions.split(",")
-            if (qa["question_uuid"], condition) not in done]
+            if (qa["question_uuid"], condition + args.suffix) not in done]
     lock = threading.Lock()
 
     def run(job):
         row = build(*job, args.budget, args.url)
+        row["condition"] += args.suffix
         with lock, out.open("a", encoding="utf-8") as sink:
             sink.write(json.dumps(row, ensure_ascii=False) + "\n")
         return row

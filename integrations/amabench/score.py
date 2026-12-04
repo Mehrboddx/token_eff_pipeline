@@ -25,6 +25,9 @@ PAIRS = [("act_cpc", "actions"), ("act_cpc", "act_random"), ("act_cpc", "act_bm2
          ("h_act_random", "h_full_batch"),
          ("ev_cpc", "ev_random"), ("ev_cpc", "ev_bm25"), ("ev_cpc", "q_cpc"), ("ev_cpc", "act_cpc"), ("ev_cpc", "full"),
          ("ev_bm25", "bm25"), ("q_cpc", "act_cpc"),
+         # budget sweep (contexts.py --suffix): the same layouts at 16k
+         ("act_cpc_16k", "act_bm25_16k"), ("act_cpc_16k", "act_cpc"), ("act_bm25_16k", "act_bm25"),
+         ("act_cpc_16k", "full"), ("act_bm25_16k", "full"),
          # local.py (Qwen3.5-9B in every role): l_r_* reads, l_s_* sends a message
          ("l_r_act_cpc", "l_r_full"), ("l_r_act_cpc", "l_r_bm25"), ("l_r_act_cpc", "l_r_trunc"),
          ("l_r_act_cpc", "l_r_act_random"), ("l_s_act_cpc", "l_s_full"), ("l_s_act_cpc", "l_s_full_batch"),
