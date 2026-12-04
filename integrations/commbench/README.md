@@ -229,3 +229,30 @@ or quote an action, and CPC ranks lines by their text, in which the step number 
 header), while BM25 scores whole steps including "Step N"; and `q_cpc` shows the evidence without the action log,
 which `act_cpc` has. CPC's value here is as a static, question-independent summary of the
 trajectory, not as a search engine. Spend about $1.3.
+
+## Step 5: a same-layout BM25 control for AMA-Bench (2026-12-04)
+
+The AMA-Bench reader result behind steps 3 and 4 (`act_cpc`, the action log plus CPC-selected observation lines at
+4k) was compared with BM25 only in BM25's own layout, without the action log. `act_bm25` (`integrations/amabench/
+contexts.py`) is the `act_cpc` layout with the observation lines ranked by BM25 against the question instead: the
+same units, packing and rendering, Okapi BM25 over word tokens (stronger than the reference whitespace split), CPU
+only. Reader Gemini 3.5 Flash-Lite, judge Gemini 3.6 Flash, as in the full run; `logs_ama/score_act_bm25.txt`.
+
+**Held-out** (160 episodes, 1,920 questions, 95% CI by episode bootstrap):
+
+| reader gets (4k) | accuracy |
+|---|---|
+| BM25 steps, no action log (`bm25`) | 0.484 |
+| action log + random lines (`act_random`) | 0.545 |
+| action log only (`actions`) | 0.549 |
+| action log + BM25 lines (`act_bm25`) | 0.588 [.559, .615] |
+| action log + CPC lines (`act_cpc`) | 0.599 [.572, .627] |
+| whole trajectory (`full`, 25k median) | 0.651 |
+
+Paired: `act_cpc` - `act_bm25` +0.012 [-0.007, +0.032]; `act_bm25` - `actions` +0.038 [+0.013, +0.064];
+`act_bm25` - `act_random` +0.043 [+0.022, +0.064].
+
+**Finding.** Most of CPC's gain on AMA-Bench is from selecting observation lines at all, in a layout that keeps the
+action log; BM25 does nearly as well. CPC's remaining edge (+1.2) is not significant. The earlier +13.9 over BM25
+(pilot) compared layouts, not rankers. CPC is ahead on causal questions (B, +3.9) and TEXT2SQL (+3.5); BM25 on state
+questions (C, +3.1). Spend about $3.5.
