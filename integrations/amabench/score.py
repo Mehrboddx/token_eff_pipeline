@@ -16,12 +16,15 @@ from pathlib import Path
 from integrations.hscbench.score import bootstrap
 
 ORDER = ["trunc", "actions", "bm25", "random", "cpc", "act_random", "act_cpc", "full",
-         "ro", "h_actions", "h_act_random", "h_act_cpc", "h_full", "h_full_batch"]  # ro, h_*: handoff.py (sender message -> receiver)
+         "ro", "h_actions", "h_act_random", "h_act_cpc", "h_full", "h_full_batch",  # ro, h_*: handoff.py
+         "q_cpc", "ev_random", "ev_bm25", "ev_cpc"]  # evidence.py (receiver searches the trajectory)
 PAIRS = [("act_cpc", "actions"), ("act_cpc", "act_random"), ("act_cpc", "cpc"), ("act_cpc", "full"), ("act_random", "actions"), ("cpc", "bm25"), ("cpc", "random"), ("cpc", "trunc"), ("cpc", "actions"), ("cpc", "full"),
          ("bm25", "random"), ("bm25", "full"),
          ("h_act_cpc", "h_act_random"), ("h_act_cpc", "h_actions"), ("h_act_cpc", "h_full"), ("h_full", "full"),
          ("h_act_cpc", "act_cpc"), ("h_act_cpc", "ro"), ("h_act_cpc", "h_full_batch"), ("h_full_batch", "full"),
-         ("h_act_random", "h_full_batch")]
+         ("h_act_random", "h_full_batch"),
+         ("ev_cpc", "ev_random"), ("ev_cpc", "ev_bm25"), ("ev_cpc", "q_cpc"), ("ev_cpc", "act_cpc"), ("ev_cpc", "full"),
+         ("ev_bm25", "bm25"), ("q_cpc", "act_cpc")]
 LONG = 32_000
 
 

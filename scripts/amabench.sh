@@ -57,6 +57,10 @@ case "${1:-}" in
     shift; runner "$VENV/bin/python" -m integrations.amabench.handoff --episodes "$R/episodes.jsonl" \
       --contexts "$R/contexts.jsonl" --out "$R/handoff_answers.jsonl" "$@"
     ;;
+  evidence)  # receiver searches the trajectory (CPC / BM25 / random); CPC arms need the compressor service
+    shift; runner "$VENV/bin/python" -m integrations.amabench.evidence --episodes "$R/episodes.jsonl" \
+      --out "$R/evidence_answers.jsonl" "$@"
+    ;;
   judge)
     shift; runner "$VENV/bin/python" -m integrations.amabench.judge --episodes "$R/episodes.jsonl" \
       --answers "$R/answers.jsonl" --out "$R/judged.jsonl" "$@"
