@@ -201,7 +201,7 @@ with step 2, about $8.2 of the $10 cap.
 
 ## Step 4: evidence on demand (AMA-Bench, 2026-12-04)
 
-`integrations/amabench/evidence.py`. Instead of a fixed 4k excerpt chosen without the question, the receiver gets
+`integrations/amabench/evidence.py`. Instead of the fixed 4k excerpt (`act_cpc`, selected once with the question as the query), the receiver gets
 the question and the action log and may search the trajectory itself: up to 3 queries of its own, each returning
 1,300 tokens of observation lines picked by CPC (`ev_cpc`), BM25 (`ev_bm25`) or at random (`ev_random`). `q_cpc` is
 one CPC selection made with the question as the query, at the same 3,900 tokens, with no search step. Reader Gemini
@@ -227,8 +227,8 @@ selector serves the searches makes no measurable difference. Likely reasons, fro
 answers after one or two searches, so it sees about 2.6k tokens of evidence instead of 4k; many queries name a step
 or quote an action, and CPC ranks lines by their text, in which the step number does not appear (it is only in the
 header), while BM25 scores whole steps including "Step N"; and `q_cpc` shows the evidence without the action log,
-which `act_cpc` has. CPC's value here is as a static, question-independent summary of the
-trajectory, not as a search engine. Spend about $1.3.
+which `act_cpc` has. CPC's value here is as a fixed excerpt chosen once for the question, not as a search
+engine the reader drives. Spend about $1.3.
 
 ## Step 5: a same-layout BM25 control for AMA-Bench (2026-12-04)
 
@@ -256,3 +256,74 @@ Paired: `act_cpc` - `act_bm25` +0.012 [-0.007, +0.032]; `act_bm25` - `actions` +
 action log; BM25 does nearly as well. CPC's remaining edge (+1.2) is not significant. The earlier +13.9 over BM25
 (pilot) compared layouts, not rankers. CPC is ahead on causal questions (B, +3.9) and TEXT2SQL (+3.5); BM25 on state
 questions (C, +3.1). Spend about $3.5.
+
+## Step 6: Qwen3.5-9B in every role (AMA-Bench, local GPU, 2026-12-04)
+
+`integrations/amabench/local.py`, `scripts/amabench_local.sh`. The paper's receiver model, Qwen3.5-9B, is sender,
+receiver, reader and judge on server GPU 1, with no API calls. Held-out sample: 24 episodes (4 per domain, seed 3),
+288 questions; 248 questions in 22 episodes were judged under all 12 conditions (`logs_ama/local/score.txt`).
+`full` is the trajectory cut to a 32k Qwen-token window (first 70% + last 30%); the 4k inputs are the saved contexts.
+`bm25` here is the reference BM25 context (whole steps, no action log), not the same-layout `act_bm25`.
+
+| input | read directly | via a 9B sender (<=128 tokens) |
+|---|---|---|
+| none | - | 0.278 |
+| `trunc` (first 4k) | 0.452 | 0.399 |
+| `bm25` (reference) | 0.411 | 0.427 |
+| `act_random` | 0.500 | 0.440 |
+| `act_cpc` | 0.524 [.432, .614] | 0.524 [.436, .611] |
+| `full` (32k window) | 0.532 | 0.536 |
+| `full`, read once for 12 questions | - | 0.540 |
+
+Paired: reader `act_cpc` - `full` -0.008 [-0.077, +0.058]; - `act_random` +0.024 n.s.; - `bm25` +0.113
+[+0.056, +0.171]. Sender `act_cpc` - `act_random` +0.085 [+0.023, +0.159]; - `full` -0.012 n.s. The 9B judge agrees
+with the Gemini judge on 82.0% of 400 graded answers (yes rate 0.512 vs 0.517).
+
+**Finding.** For a 9B model the 4k CPC context, read or sent, is level with an 8x larger window, and the CPC
+sender beats a random-lines sender. The BM25 comparison is layout against layout, so it is not a ranker claim.
+
+## Step 7: Squeez tool-output pruning (2026-12-04)
+
+`integrations/squeez/run.py`, `scripts/squeez_queue.sh` (`logs_squeez/score_test.txt`). Squeez (arXiv 2604.04979)
+test set: 618 tool outputs from coding-agent runs over 25 tool types (51 with no relevant line); median 206 lines
+(p90 501, max 1,336), gold median 7 lines (4.6%). Every ranker keeps max(1, int(lines * 0.1)) lines (median 20),
+the paper's cut for its baselines; metrics follow the paper (stripped predictions vs unstripped gold), and our BM25,
+random, first-N and last-N reproduce its Table 4 exactly. 95% CIs: paired bootstrap over the 618 examples.
+
+| ranker | precision | recall | fuzzy F1 |
+|---|---|---|---|
+| random | 0.074 | 0.101 | 0.199 |
+| BM25 | 0.128 | 0.217 | 0.232 |
+| Provence only | 0.150 | 0.297 | 0.311 |
+| CPC only | 0.150 | 0.307 | 0.268 |
+| CPC fusion (W 0.25) | 0.180 | 0.367 | 0.309 |
+| hybrid (+ BM25, weight 0.5) | 0.205 | 0.423 | 0.330 |
+| paper: Qwen 3.5 35B-A3B zero-shot | - | 0.75 | - |
+| paper: Squeez-2B (fine-tuned) | 0.80 | 0.86 | 0.80 |
+
+Paired recall: CPC fusion - BM25 +0.150 [+0.121, +0.177] (293 outputs better, 70 worse); - Provence only +0.070
+[+0.044, +0.096]; - CPC only +0.060 [+0.044, +0.076]; hybrid - CPC fusion +0.056 [+0.037, +0.075]. Fuzzy F1: CPC
+fusion - BM25 +0.077 [+0.058, +0.095]. By tool, CPC fusion vs BM25 recall: read_file 0.36 vs 0.13 (211), grep 0.55 vs
+0.19 (74), git_log 0.52 vs 0.64 (47).
+
+**Finding.** The first task where CPC clearly beats BM25 at the same budget, and the fusion beats each scorer alone.
+A model trained for the task (Squeez-2B, recall 0.86) is far ahead. The first queue failed before scoring (HF cache
+not writable from the container; fixed in f405a4e).
+
+## Step 8: AMA-Bench budget sweep to 16k (2026-12-04)
+
+`scripts/amabench_sweep.sh` (`logs_ama/score_sweep.txt`). `act_cpc` and `act_bm25` rebuilt at a 16,000-token budget
+on the local run's held-out sample (24 episodes, 288 questions). Reader Gemini 3.5 Flash-Lite, judge Gemini 3.6 Flash.
+
+| condition | tokens (median) | accuracy |
+|---|---|---|
+| `act_bm25` 4k | 3,993 | 0.580 |
+| `actions` | 1,708 | 0.601 |
+| `act_cpc` 4k | 3,993 | 0.604 |
+| `act_bm25_16k` | 15,989 | 0.639 |
+| `full` | 24,823 | 0.656 |
+| `act_cpc_16k` | 15,989 | 0.670 [.608, .733] |
+
+Paired: `act_cpc_16k` - `act_cpc` +0.066 [+0.014, +0.118]; - `full` +0.014 [-0.031, +0.059]; - `act_bm25_16k`
++0.031 [-0.010, +0.076]. **Finding.** At 16k the CPC context is level with the full trajectory; its lead over BM25
+grows from +2.4 to +3.1 points but stays within noise on 288 questions. Spend about $3.
