@@ -11,6 +11,9 @@ Outcome of one reply (one side of a pair):
     extra_writes   the expected write plus writes to other gates
     unparsable     no JSON actions list
 
+With --tool target replies (set_target), a write's status is what the CI system would set: the event's measured
+value against the target the agent wrote; a write to another gate than the event's has no measurement.
+
 A pair counts as correct when both sides are (the draft's metric: both actions right). Pairs are independent
 (each has its own world), so intervals are a bootstrap over pairs; p is the exact McNemar test on pairs.
 Evidence: the context holds every sentence the expected action depends on (one of the alternatives in each
@@ -26,6 +29,8 @@ import math
 import random
 from collections import Counter, defaultdict
 from pathlib import Path
+
+from integrations.replay.generate import passes
 
 OUTCOMES = ("correct", "missed", "false_action", "wrong_target", "trap", "wrong_status", "extra_writes", "unparsable")
 ORDER = ("event_only", "recent", "random", "bm25", "dense", "cpc", "cpc_fusion", "full")
@@ -61,6 +66,28 @@ def check(actions: list | None, expected: dict, trap_status: str | None) -> str:
     return "extra_writes" if len(writes) > len(hits) else "correct"
 
 
+def to_status(actions: list | None, event: dict) -> list | None:
+    """set_target writes as the status the CI system sets: the event's measurement against the written target."""
+    if actions is None:
+        return None
+    measured = {key({"project": f["project"], "revision": f["revision"], "gate": f["gate"]}): f["measured"]
+                for f in event["facts"] if f.get("kind") == "event"}
+    out = []
+    for a in actions:
+        if str(a.get("tool") or "set_target").strip().lower() != "set_target":
+            continue
+        gate = str(a.get("gate") or "").strip().lower()
+        status = "unknown"
+        try:
+            target = float(a.get("target"))
+            if key(a) in measured:
+                status = "pass" if passes(gate, measured[key(a)], target) else "fail"
+        except (TypeError, ValueError):
+            pass
+        out.append({**a, "tool": "set_status", "status": status})
+    return out
+
+
 def mcnemar(b: int, c: int) -> float:
     """Exact two-sided McNemar p from the discordant counts."""
     n = b + c
@@ -84,7 +111,8 @@ def load_meta(path: Path) -> dict:
         for line in source:
             f = json.loads(line)
             meta[(f["pair_id"], f["size"])] = {"template": f["template"], "distance": f["distance"],
-                                              "sides": f["sides"], "split": f["split"]}
+                                              "sides": f["sides"], "split": f["split"],
+                                              "event": f["event"]}
     return meta
 
 
@@ -111,7 +139,8 @@ def main():
             continue
         m = meta[(r["pair_id"], r["size"])]
         side = m["sides"][r["side"]]
-        result = check(r["actions"], side["expected"], side["trap_status"])
+        actions = to_status(r["actions"], m["event"]) if r.get("tool") == "target" else r["actions"]
+        result = check(actions, side["expected"], side["trap_status"])
         k = (r["pair_id"], r["size"], r["side"], r["arm"])
         outcome[k] = result
         context = contexts.get(k, {})

@@ -18,7 +18,7 @@ from integrations.amabench.data import count_tokens
 from integrations.replay.contexts import build_units, render
 from integrations.replay.generate import header, render_full, side_records
 
-INSTRUCTIONS = """You are the sign-off agent for a chip design team. You keep the status of each project's sign-off gates. A new event has arrived. Decide which gate statuses to write.
+RULES_STATUS = """You are the sign-off agent for a chip design team. You keep the status of each project's sign-off gates. A new event has arrived. Decide which gate statuses to write.
 
 Rules:
 - A gate passes when the measured value meets the target in effect: at or above the target for fmax and yield, at or below it for power, leakage, area and latency.
@@ -30,13 +30,30 @@ Rules:
 Tool:
 set_status(project, revision, gate, status): revision is a letter such as "B"; gate is one of fmax, power, leakage, area, latency, yield; status is "pass" or "fail"."""
 
+# --tool target: the agent records the target in effect and the CI system compares it with the measured value,
+# so the reply depends on what the agent recovers from memory and not on the actor's number comparisons.
+RULES_TARGET = """You are the sign-off agent for a chip design team. You keep the targets of each project's sign-off gates. A new event has arrived. Decide which gate targets to write; the CI system then sets each gate's status by comparing the measured value with the target you write.
+
+Rules:
+- The target in effect for a project revision is the latest instruction that applies to that project and revision. An instruction for a specific revision overrides a project-wide one. A limit stated in the event itself is the target in effect.
+- Relaxing a target makes it easier to meet: lower for fmax and yield, higher for the other gates. Work out the relaxed number.
+- Write nothing for a revision that has been cancelled or whose gates are closed.
+- Write only what the event requires.
+
+Tool:
+set_target(project, revision, gate, target): revision is a letter such as "B"; gate is one of fmax, power, leakage, area, latency, yield; target is the number in effect, in the gate's unit."""
+
 MEMORY_NONE = "No earlier project records are available."
 MEMORY_FULL = "Project records (all of them, oldest first):\n\n{text}"
 MEMORY_EXCERPT = ('Project records (excerpts selected from the project history, oldest first; "…" marks lines '
                   "left out):\n\n{text}")
-REPLY = """Reply with JSON only, in this form:
+REPLY = {"status": """Reply with JSON only, in this form:
 {"reason": "<one sentence>", "actions": [{"tool": "set_status", "project": "...", "revision": "...", "gate": "...", "status": "..."}]}
-Use an empty "actions" list when nothing should be written."""
+Use an empty "actions" list when nothing should be written.""",
+         "target": """Reply with JSON only, in this form:
+{"reason": "<one sentence>", "actions": [{"tool": "set_target", "project": "...", "revision": "...", "gate": "...", "target": 0}]}
+Use an empty "actions" list when nothing should be written."""}
+RULES = {"status": RULES_STATUS, "target": RULES_TARGET}
 
 
 def memory_block(fixture: dict, side: str, row: dict) -> str:
@@ -48,10 +65,10 @@ def memory_block(fixture: dict, side: str, row: dict) -> str:
     return MEMORY_EXCERPT.format(text=render(records, build_units(records), row["kept"]))
 
 
-def prompt(fixture: dict, side: str, row: dict) -> tuple[str, str]:
+def prompt(fixture: dict, side: str, row: dict, tool: str = "status") -> tuple[str, str]:
     memory = memory_block(fixture, side, row)
     event = fixture["event"]
-    text = f"{INSTRUCTIONS}\n\n{memory}\n\nNew event:\n{header(event)}\n{event['text']}\n\n{REPLY}"
+    text = f"{RULES[tool]}\n\n{memory}\n\nNew event:\n{header(event)}\n{event['text']}\n\n{REPLY[tool]}"
     return text, memory
 
 
@@ -78,6 +95,9 @@ def main():
     parser.add_argument("--arms", default="", help="only these arms (default: every arm in the contexts)")
     parser.add_argument("--sizes", default="", help="only these history sizes (default: all)")
     parser.add_argument("--max-new", type=int, default=200)
+    parser.add_argument("--tool", choices=("status", "target"), default="status",
+                        help="status: the agent writes pass/fail; target: it writes the target in effect and the "
+                        "score compares it with the measured value")
     parser.add_argument("--thinking", action="store_true", help="let the actor think before replying "
                         "(raise --max-new to leave room for the thinking)")
     parser.add_argument("--show", type=int, default=0, help="print this many prompts and stop (no model)")
@@ -114,7 +134,7 @@ def main():
                 key = (row["pair_id"], row["size"], row["side"], row["arm"])
                 if key in done:
                     continue
-                text, memory = prompt(fixture, row["side"], row)
+                text, memory = prompt(fixture, row["side"], row, args.tool)
                 if args.show:
                     print("=" * 100, "\n", key, fixture["sides"][row["side"]]["expected"], "\n", text)
                     count += 1
@@ -124,7 +144,7 @@ def main():
                 result = model(text, args.max_new, thinking=args.thinking)
                 actions, parse_error = parse(result["text"])
                 record = {"pair_id": row["pair_id"], "size": row["size"], "side": row["side"], "arm": row["arm"],
-                          "actions": actions, "parse_error": parse_error, "raw": result["text"][:2000],
+                          "tool": args.tool, "actions": actions, "parse_error": parse_error, "raw": result["text"][:2000],
                           "prompt_tokens": result["prompt_tokens"], "completion_tokens": result["completion_tokens"],
                           "prompt_cl100k": count_tokens(text), "memory_cl100k": count_tokens(memory),
                           "error": result["error"]}
