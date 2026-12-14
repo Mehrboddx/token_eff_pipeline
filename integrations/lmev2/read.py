@@ -3,9 +3,10 @@
 Reader: Qwen/Qwen3.5-9B, the paper's reader, on one GPU through transformers, with the official domain system
 prompt and message layout (text only). Departures from the paper's runs, the same for every arm: greedy
 decoding instead of temperature 0.6 (paired comparisons without sampling noise), thinking off, at most
---max-new tokens. Scoring: evaluation/qa_eval_metrics.py of the pinned official clone; an answer of "unknown"
-counts as wrong, as in the harness. The two LLM-judged types (abstention and gotchas, judged by GPT-5.2 in the
-paper) are answered and stored but not scored here (judged=False); questions with a screenshot are left out.
+--max-new tokens (2048: at 768 about a quarter of the smoke replies were cut before their \\boxed answer).
+Scoring: evaluation/qa_eval_metrics.py of the pinned official clone; an answer of "unknown" counts as wrong, as
+in the harness. The two LLM-judged types (abstention and gotchas, judged by GPT-5.2 in the paper) are answered and
+stored but not scored here (judged=False); questions with a screenshot are left out.
 
     python -m integrations.lmev2.read --contexts logs_lmev2/contexts.jsonl --out logs_lmev2/answers.jsonl
 """
@@ -77,7 +78,7 @@ def main():
     parser.add_argument("--contexts", default="logs_lmev2/contexts.jsonl")
     parser.add_argument("--out", default="logs_lmev2/answers.jsonl")
     parser.add_argument("--arms", default="")
-    parser.add_argument("--max-new", type=int, default=768)
+    parser.add_argument("--max-new", type=int, default=2048)
     parser.add_argument("--show", type=int, default=0, help="print this many prompts and stop (no model)")
     args = parser.parse_args()
 

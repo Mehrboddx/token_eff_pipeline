@@ -10,6 +10,7 @@ cd ~/token_eff_pipeline
 PAIRS="${PAIRS:-12}"
 OUT="${OUT:-logs_replay/smoke}"
 SIZES="${SIZES:-3000,16000,64000}"
+TOOL="${TOOL:-target}"  # target: the agent submits the target in effect, the CI system sets pass/fail (act.py)
 
 while docker ps --format '{{.Names}}' | grep -qE '^(cpc-compress|amabench_local_|squeez_eval|replay_)'; do sleep 120; done
 used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 1)
@@ -28,7 +29,7 @@ replay() {  # replay <name> <gpu: yes|no> <module> <args...>
   docker run --rm --name "replay_$name" "${flags[@]}" --network host --cpus 4 --user "$(id -u):$(id -g)" \
     -v "$PWD/logs_replay:/app/logs_replay" -v "$HOME/.cache/huggingface:/hf" -v "$PWD/third_party/replay-hf:/hf2" \
     -v "$PWD/third_party/hsc-cache/tiktoken:/tiktoken" -e TIKTOKEN_CACHE_DIR=/tiktoken -e DENSE_CACHE=/hf2 \
-    -e HF_HOME=/hf -e HOME=/tmp -e HF_TOKEN -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    -e HF_HOME=/hf -e HOME=/tmp -e HF_TOKEN -e PYTHONUNBUFFERED=1 -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     -e USER="$(id -un)" -e LOGNAME="$(id -un)" -e TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor -e TRITON_CACHE_DIR=/tmp/triton \
     --entrypoint python longmemeval-eval -m "$@"
 }
@@ -59,9 +60,14 @@ replay dense yes integrations.replay.contexts --fixtures "$OUT/fixtures.jsonl" \
   --out "$OUT/contexts.jsonl" --arms dense || { echo "$(date) FAIL dense arm"; exit 1; }
 check "$OUT/contexts.jsonl" "dense arm"
 
-echo "$(date) actor: Qwen3.5-9B"
-replay act yes integrations.replay.act --fixtures "$OUT/fixtures.jsonl" --contexts "$OUT/contexts.jsonl" \
-  --out "$OUT/actions.jsonl" || { echo "$(date) FAIL actor"; exit 1; }
+echo "$(date) actor: Qwen3.5-9B, tool $TOOL"
+for attempt in 1 2 3; do  # the actor resumes from its output, so a crash costs only the reply in flight
+  replay act yes integrations.replay.act --fixtures "$OUT/fixtures.jsonl" --contexts "$OUT/contexts.jsonl" \
+    --out "$OUT/actions.jsonl" --tool "$TOOL" && break
+  echo "$(date) actor attempt $attempt failed"
+  [ "$attempt" -lt 3 ] || { echo "$(date) FAIL actor"; exit 1; }
+  sleep 60
+done
 check "$OUT/actions.jsonl" "actor"
 
 replay score no integrations.replay.score --fixtures "$OUT/fixtures.jsonl" --contexts "$OUT/contexts.jsonl" \
