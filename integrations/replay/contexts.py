@@ -101,12 +101,15 @@ class Dense:
     text (the two sides and the sizes of a pair share almost all of their units)."""
 
     def __init__(self, device: str = "cuda:0"):
+        import os
+
         import torch
         from transformers import AutoModel, AutoTokenizer
 
+        cache = os.environ.get("DENSE_CACHE")  # a cache this experiment owns (the shared one is read-only here)
         self.torch, self.device = torch, device
-        self.tok = AutoTokenizer.from_pretrained(DENSE_MODEL, padding_side="left")
-        self.model = AutoModel.from_pretrained(DENSE_MODEL, dtype=torch.float16).to(device).eval()
+        self.tok = AutoTokenizer.from_pretrained(DENSE_MODEL, padding_side="left", cache_dir=cache)
+        self.model = AutoModel.from_pretrained(DENSE_MODEL, dtype=torch.float16, cache_dir=cache).to(device).eval()
         self.cache: dict[str, object] = {}
 
     def embed(self, texts: list[str]):
