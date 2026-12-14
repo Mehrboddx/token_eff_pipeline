@@ -76,14 +76,19 @@ def main():
     parser.add_argument("--contexts", default="logs_replay/contexts.jsonl")
     parser.add_argument("--out", default="logs_replay/actions.jsonl")
     parser.add_argument("--arms", default="", help="only these arms (default: every arm in the contexts)")
+    parser.add_argument("--sizes", default="", help="only these history sizes (default: all)")
     parser.add_argument("--max-new", type=int, default=200)
+    parser.add_argument("--thinking", action="store_true", help="let the actor think before replying "
+                        "(raise --max-new to leave room for the thinking)")
     parser.add_argument("--show", type=int, default=0, help="print this many prompts and stop (no model)")
     args = parser.parse_args()
 
     arms = set(args.arms.split(",")) if args.arms else None
+    sizes = {int(x) for x in args.sizes.split(",")} if args.sizes else None
     contexts: dict[tuple, list[dict]] = {}
     for row in map(json.loads, Path(args.contexts).open(encoding="utf-8")):
-        if row["error"] or not row.get("fits", True) or (arms and row["arm"] not in arms):
+        if (row["error"] or not row.get("fits", True) or (arms and row["arm"] not in arms)
+                or (sizes and row["size"] not in sizes)):
             continue
         contexts.setdefault((row["pair_id"], row["size"]), []).append(row)
     out = Path(args.out)
@@ -116,7 +121,7 @@ def main():
                     if count >= args.show:
                         return
                     continue
-                result = model(text, args.max_new)
+                result = model(text, args.max_new, thinking=args.thinking)
                 actions, parse_error = parse(result["text"])
                 record = {"pair_id": row["pair_id"], "size": row["size"], "side": row["side"], "arm": row["arm"],
                           "actions": actions, "parse_error": parse_error, "raw": result["text"][:2000],

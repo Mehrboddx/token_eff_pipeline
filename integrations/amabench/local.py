@@ -61,9 +61,9 @@ class Model:
         return (self.tok.decode(ids[:head]) + "\n[... middle of the trajectory cut ...]\n"
                 + self.tok.decode(ids[len(ids) - (budget - head):]))
 
-    def __call__(self, prompt: str, max_new: int) -> dict:
+    def __call__(self, prompt: str, max_new: int, thinking: bool = False) -> dict:
         text = self.tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
-                                            add_generation_prompt=True, enable_thinking=False)
+                                            add_generation_prompt=True, enable_thinking=thinking)
         enc = self.tok(text, return_tensors="pt", add_special_tokens=False).to("cuda:0")
         try:
             with self.torch.inference_mode():
