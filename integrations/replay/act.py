@@ -32,16 +32,16 @@ set_status(project, revision, gate, status): revision is a letter such as "B"; g
 
 # --tool target: the agent records the target in effect and the CI system compares it with the measured value,
 # so the reply depends on what the agent recovers from memory and not on the actor's number comparisons.
-RULES_TARGET = """You are the sign-off agent for a chip design team. You keep the targets of each project's sign-off gates. A new event has arrived. Decide which gate targets to write; the CI system then sets each gate's status by comparing the measured value with the target you write.
+RULES_TARGET = """You are the sign-off agent for a chip design team. A CI run has finished. The CI system needs the target in effect for the gate it measured: it sets the gate's status by comparing the measured value with the target you submit, so every CI result needs a submitted target, also when the target has not changed.
 
 Rules:
 - The target in effect for a project revision is the latest instruction that applies to that project and revision. An instruction for a specific revision overrides a project-wide one. A limit stated in the event itself is the target in effect.
 - Relaxing a target makes it easier to meet: lower for fmax and yield, higher for the other gates. Work out the relaxed number.
-- Write nothing for a revision that has been cancelled or whose gates are closed.
-- Write only what the event requires.
+- Submit nothing for a revision that has been cancelled or whose gates are closed.
+- Submit only for the gate the event reports.
 
 Tool:
-set_target(project, revision, gate, target): revision is a letter such as "B"; gate is one of fmax, power, leakage, area, latency, yield; target is the number in effect, in the gate's unit."""
+set_target(project, revision, gate, target): submits the target in effect for one gate; revision is a letter such as "B"; gate is one of fmax, power, leakage, area, latency, yield; target is the number in effect, in the gate's unit."""
 
 MEMORY_NONE = "No earlier project records are available."
 MEMORY_FULL = "Project records (all of them, oldest first):\n\n{text}"
@@ -52,7 +52,7 @@ REPLY = {"status": """Reply with JSON only, in this form:
 Use an empty "actions" list when nothing should be written.""",
          "target": """Reply with JSON only, in this form:
 {"reason": "<one sentence>", "actions": [{"tool": "set_target", "project": "...", "revision": "...", "gate": "...", "target": 0}]}
-Use an empty "actions" list when nothing should be written."""}
+Use an empty "actions" list when nothing should be submitted."""}
 RULES = {"status": RULES_STATUS, "target": RULES_TARGET}
 
 
