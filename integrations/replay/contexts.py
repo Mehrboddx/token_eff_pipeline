@@ -100,7 +100,7 @@ class Dense:
     """Qwen3-Embedding-0.6B: last-token pooling, the query with its instruction, unit embeddings cached by
     text (the two sides and the sizes of a pair share almost all of their units)."""
 
-    def __init__(self, device: str = "cuda:0"):
+    def __init__(self, device: str = "cuda:0", task: str = DENSE_TASK):
         import os
 
         import torch
@@ -111,6 +111,7 @@ class Dense:
         self.tok = AutoTokenizer.from_pretrained(DENSE_MODEL, padding_side="left", cache_dir=cache)
         self.model = AutoModel.from_pretrained(DENSE_MODEL, dtype=torch.float16, cache_dir=cache).to(device).eval()
         self.cache: dict[str, object] = {}
+        self.task = task
 
     def embed(self, texts: list[str]):
         torch = self.torch
@@ -130,7 +131,7 @@ class Dense:
                 self.cache[text] = vector
         if len(self.cache) > 200_000:
             self.cache.clear()
-        q = self.embed([f"Instruct: {DENSE_TASK}\nQuery:{query}"])[0]
+        q = self.embed([f"Instruct: {self.task}\nQuery:{query}"])[0]
         matrix = self.torch.stack([self.cache[t] for t in texts])
         return (matrix @ q).tolist()
 
