@@ -11,6 +11,7 @@ PAIRS="${PAIRS:-12}"
 OUT="${OUT:-logs_replay/smoke}"
 SIZES="${SIZES:-3000,16000,64000}"
 TOOL="${TOOL:-target}"  # target: the agent submits the target in effect, the CI system sets pass/fail (act.py)
+CPC_PORT="${CPC_PORT:-18765}"  # 127.0.0.1:8765 is taken by another service on the server
 
 while docker ps --format '{{.Names}}' | grep -qE '^(cpc-compress|amabench_local_|squeez_eval|replay_)'; do sleep 120; done
 used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 1)
@@ -40,16 +41,16 @@ check() {  # check <file> <step>
 }
 
 echo "$(date) fixtures: $PAIRS pairs at $SIZES"
-replay gen no integrations.replay.generate --pairs "$PAIRS" --sizes "$SIZES" --out "$OUT/fixtures.jsonl" \
-  || { echo "$(date) FAIL fixtures"; exit 1; }
+[ -s "$OUT/fixtures.jsonl" ] || replay gen no integrations.replay.generate --pairs "$PAIRS" --sizes "$SIZES" \
+  --out "$OUT/fixtures.jsonl" || { echo "$(date) FAIL fixtures"; exit 1; }
 replay cpu no integrations.replay.contexts --fixtures "$OUT/fixtures.jsonl" --out "$OUT/contexts.jsonl" \
   --arms event_only,recent,random,bm25,full || { echo "$(date) FAIL cpu arms"; exit 1; }
 check "$OUT/contexts.jsonl" "cpu arms"
 
 echo "$(date) starting the compressor on GPU 1"
-GPU=1 bash scripts/cooperbench.sh server || { echo "$(date) FAIL compressor"; exit 1; }
+GPU=1 CPC_PORT="$CPC_PORT" bash scripts/cooperbench.sh server || { echo "$(date) FAIL compressor"; exit 1; }
 replay cpc no integrations.replay.contexts --fixtures "$OUT/fixtures.jsonl" --out "$OUT/contexts.jsonl" \
-  --arms cpc,cpc_fusion --url http://127.0.0.1:8765
+  --arms cpc,cpc_fusion --url "http://127.0.0.1:$CPC_PORT"
 status=$?
 docker rm -f cpc-compress >/dev/null 2>&1
 echo "$(date) compressor stopped"

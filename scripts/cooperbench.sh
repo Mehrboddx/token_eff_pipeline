@@ -6,7 +6,7 @@
 #     (task containers, its own Redis) through the mounted socket.
 #
 #   scripts/cooperbench.sh setup                  # clone CooperBench (pinned), venv, pull flash task images
-#   scripts/cooperbench.sh server                 # start the compressor service (GPU $GPU, port 8765)
+#   scripts/cooperbench.sh server                 # start the compressor service (GPU $GPU, port $CPC_PORT)
 #   scripts/cooperbench.sh run <arm> <name> [cooperbench run args...]
 #   scripts/cooperbench.sh eval <name> [cooperbench eval args...]
 #   scripts/cooperbench.sh report <baseline> <run>...
@@ -39,6 +39,7 @@ LLM_KEY_FILE="${LLM_KEY_FILE:-$ROOT/.llm_proxy_key}"
 CONCURRENCY="${CONCURRENCY:-3}"
 EVAL_CONCURRENCY="${EVAL_CONCURRENCY:-3}"
 REDIS_PORT="${REDIS_PORT:-16379}"
+CPC_PORT="${CPC_PORT:-8765}"  # host port of the compressor service (8765 can be taken on the shared machine)
 # logs/ is written by the root-run GPU containers, so CooperBench logs live apart, owned by the caller.
 LOG_ROOT="${LOG_ROOT:-$ROOT/logs_cooperbench}"
 # Every container this experiment starts carries the label cpc-cb=1, so it can be found
@@ -105,11 +106,11 @@ for task in json.load(open('dataset/subsets/flash.json'))['tasks']:
     ;;
   server)
     docker rm -f cpc-compress >/dev/null 2>&1 || true
-    docker run -d --name cpc-compress --label cpc-cb=1 --gpus "device=$GPU" -p 127.0.0.1:8765:8765 \
+    docker run -d --name cpc-compress --label cpc-cb=1 --gpus "device=$GPU" -p "127.0.0.1:$CPC_PORT:8765" \
       -v "$HOME/.cache/huggingface:/root/.cache/huggingface" -e HF_TOKEN \
       --entrypoint python longmemeval-eval -m integrations.cooperbench.compress_server --host 0.0.0.0 --port 8765
     for _ in $(seq 1 120); do
-      curl -sf http://127.0.0.1:8765/health >/dev/null && { echo "compressor ready"; exit 0; }
+      curl -sf "http://127.0.0.1:$CPC_PORT/health" >/dev/null && { echo "compressor ready"; exit 0; }
       sleep 5
     done
     echo "compressor did not come up:"; docker logs --tail 30 cpc-compress; exit 1
