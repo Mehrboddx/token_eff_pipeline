@@ -10,6 +10,7 @@ not reachable through any tool: what the agent knows of the history is what its 
 
 import argparse
 import json
+import random
 import re
 import time
 from pathlib import Path
@@ -101,14 +102,32 @@ def main():
     parser.add_argument("--thinking", action="store_true", help="let the actor think before replying "
                         "(raise --max-new to leave room for the thinking)")
     parser.add_argument("--show", type=int, default=0, help="print this many prompts and stop (no model)")
+    parser.add_argument("--prompts-out", default="", help="write the prompts to this jsonl and stop (no model); "
+                        "integrations.replay.act_api answers them with an API model")
+    parser.add_argument("--ignore-fits", action="store_true", help="keep full-history rows longer than the local "
+                        "actor's window (for a long-context API actor)")
+    parser.add_argument("--sample", type=int, default=0, help="only this many pairs per template (seeded), "
+                        "the same pairs at every size")
+    parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
     arms = set(args.arms.split(",")) if args.arms else None
     sizes = {int(x) for x in args.sizes.split(",")} if args.sizes else None
+    keep_pairs = None
+    if args.sample:
+        by_template: dict[str, set] = {}
+        with Path(args.fixtures).open(encoding="utf-8") as source:
+            for line in source:
+                head = json.loads(line)
+                by_template.setdefault(head["template"], set()).add(head["pair_id"])
+        rng = random.Random(args.seed)
+        keep_pairs = {p for t in sorted(by_template)
+                      for p in rng.sample(sorted(by_template[t]), min(args.sample, len(by_template[t])))}
     contexts: dict[tuple, list[dict]] = {}
     for row in map(json.loads, Path(args.contexts).open(encoding="utf-8")):
-        if (row["error"] or not row.get("fits", True) or (arms and row["arm"] not in arms)
-                or (sizes and row["size"] not in sizes)):
+        if (row["error"] or (not row.get("fits", True) and not args.ignore_fits)
+                or (arms and row["arm"] not in arms) or (sizes and row["size"] not in sizes)
+                or (keep_pairs is not None and row["pair_id"] not in keep_pairs)):
             continue
         contexts.setdefault((row["pair_id"], row["size"]), []).append(row)
     out = Path(args.out)
@@ -120,8 +139,10 @@ def main():
                if (r["pair_id"], r["size"], r["side"], r["arm"]) not in done)
     print(f"{todo} prompts to answer", flush=True)
 
-    model = None
-    if not args.show:
+    model, dump = None, None
+    if args.prompts_out:
+        dump = Path(args.prompts_out).open("w", encoding="utf-8")
+    elif not args.show:
         from integrations.amabench.local import Model
 
         model = Model()
@@ -141,6 +162,13 @@ def main():
                     if count >= args.show:
                         return
                     continue
+                if dump:
+                    dump.write(json.dumps({"pair_id": row["pair_id"], "size": row["size"], "side": row["side"],
+                                           "arm": row["arm"], "tool": args.tool, "prompt": text,
+                                           "prompt_cl100k": count_tokens(text),
+                                           "memory_cl100k": count_tokens(memory)}, ensure_ascii=False) + "\n")
+                    count += 1
+                    continue
                 result = model(text, args.max_new, thinking=args.thinking)
                 actions, parse_error = parse(result["text"])
                 record = {"pair_id": row["pair_id"], "size": row["size"], "side": row["side"], "arm": row["arm"],
@@ -155,6 +183,8 @@ def main():
                     peak = model.torch.cuda.max_memory_allocated() / 2**30
                     print(f"{count}/{todo} {time.time() - t0:.0f}s peak {peak:.1f} GiB "
                           f"{record['error'] or ''}", flush=True)
+    if dump:
+        dump.close()
     print(f"act done: {count} prompts, {time.time() - t0:.0f}s", flush=True)
 
 
