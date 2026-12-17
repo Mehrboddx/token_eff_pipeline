@@ -33,7 +33,7 @@ from pathlib import Path
 from integrations.replay.generate import passes
 
 OUTCOMES = ("correct", "missed", "false_action", "wrong_target", "trap", "wrong_status", "extra_writes", "unparsable")
-ORDER = ("event_only", "recent", "random", "bm25", "dense", "cpc", "cpc_fusion", "full")
+ORDER = ("event_only", "recent", "random", "bm25", "dense", "cpc", "cpc_fusion", "provence", "full")
 
 
 def norm_revision(value) -> str:

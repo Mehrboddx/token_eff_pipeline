@@ -7,6 +7,8 @@
     dense       units ranked by cosine similarity to the event, Qwen3-Embedding-0.6B (GPU)
     cpc         units ranked by CPC-Mistral: the compressor service's /score with Provence weight 0
     cpc_fusion  CPC + Provence fused at the service's weight (the secondary scorer comparison)
+    provence    Provence alone (the service's /score with Provence weight 1): the control that says whether
+                a cpc_fusion gain comes from CPC or from Provence
     full        every record; acted on only where the rendered history fits the acting model's window
 
 Every ranked arm uses the same units (each record's lines and sentences, built as the compressor service
@@ -31,8 +33,8 @@ from pathlib import Path
 from integrations.amabench.data import count_tokens
 from integrations.replay.generate import header, render_full, side_records
 
-ARMS = ("event_only", "recent", "random", "bm25", "dense", "cpc", "cpc_fusion", "full")
-RANKED = ("recent", "random", "bm25", "dense", "cpc", "cpc_fusion")
+ARMS = ("event_only", "recent", "random", "bm25", "dense", "cpc", "cpc_fusion", "provence", "full")
+RANKED = ("recent", "random", "bm25", "dense", "cpc", "cpc_fusion", "provence")
 DENSE_MODEL = "Qwen/Qwen3-Embedding-0.6B"
 DENSE_TASK = "Given an event from a project's tools, retrieve earlier project records needed to act on it"
 
@@ -151,7 +153,7 @@ def arm_scores(arm: str, fixture: dict, side: str, units: list, query: str, url:
     if arm == "dense":
         return dense.scores(query, [u.text for u in units])
     records = side_records(fixture, side)
-    selection = {"provence_weight": 0.0} if arm == "cpc" else {}
+    selection = {"cpc": {"provence_weight": 0.0}, "provence": {"provence_weight": 1.0}}.get(arm, {})
     scores = service_scores(url, records, query, selection)
     if len(scores) != len(units):
         raise RuntimeError(f"service returned {len(scores)} units, expected {len(units)}")
