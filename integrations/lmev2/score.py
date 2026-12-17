@@ -15,7 +15,7 @@ from pathlib import Path
 
 from integrations.replay.score import bootstrap, mcnemar
 
-ORDER = ("none", "random", "bm25", "dense", "cpc")
+ORDER = ("none", "random", "bm25", "dense", "cpc", "provence", "cpc_fusion", "dense_fusion")
 
 
 def pct(x: float) -> str:
