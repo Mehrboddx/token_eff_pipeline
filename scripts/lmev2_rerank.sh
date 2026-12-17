@@ -2,7 +2,7 @@
 # Provence re-rankers on LongMemEval-V2 (integrations/lmev2/rerank.py) added to a finished run, GPU 1 only, one
 # job at a time: shared shortlists (BM25 + dense + CPC) and the provence, cpc_fusion and dense_fusion arms, the
 # Qwen3.5-9B reader on those arms (appends to the run's answers), then the score of the whole run
-# (score_rerank.txt; score.txt is kept).
+# (score_rerank.txt; score.txt is kept). Offline Hub: every model is already in the caches (the shared one is read-only).
 #
 #   OUT=logs_lmev2/small setsid nohup bash queue_out/lmev2_rerank.sh > queue_out/lmev2_rerank.log 2>&1 &
 cd ~/token_eff_pipeline
@@ -29,7 +29,7 @@ lme() {  # lme <name> <gpu: yes|no> <module> <args...>
     -v "$PWD/third_party/lmev2-data:/app/third_party/lmev2-data:ro" \
     -v "$HOME/.cache/huggingface:/hf" -v "$PWD/third_party/replay-hf:/hf2" \
     -v "$PWD/third_party/hsc-cache/tiktoken:/tiktoken" -e TIKTOKEN_CACHE_DIR=/tiktoken -e DENSE_CACHE=/hf2 \
-    -e HF_HOME=/hf -e HOME=/tmp -e HF_TOKEN -e PYTHONUNBUFFERED=1 -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    -e HF_HOME=/hf -e HF_HUB_OFFLINE=1 -e HOME=/tmp -e HF_TOKEN -e PYTHONUNBUFFERED=1 -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     -e USER="$(id -un)" -e LOGNAME="$(id -un)" -e TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor -e TRITON_CACHE_DIR=/tmp/triton \
     --entrypoint python longmemeval-eval -m "$@"
 }
