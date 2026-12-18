@@ -146,17 +146,28 @@ class ProvenceModel:
     def keep_probs(self, sequences: Sequence[Sequence[int]]) -> list[list[float]]:
         torch = self._torch
         probs: list[list[float]] = []
+        size, start = self.batch_size, 0
         with torch.no_grad():
-            for start in range(0, len(sequences), self.batch_size):
-                batch = sequences[start : start + self.batch_size]
+            while start < len(sequences):
+                batch = sequences[start : start + size]
                 width = max(len(ids) for ids in batch)
                 ids = torch.full((len(batch), width), PAD_ID, dtype=torch.long)
                 for row, sequence in enumerate(batch):
                     ids[row, : len(sequence)] = torch.tensor(sequence, dtype=torch.long)
                 ids = ids.to(self.device)
-                hidden = self.encoder(input_ids=ids, attention_mask=(ids != PAD_ID).long()).last_hidden_state
-                keep = torch.softmax(self.head(hidden).float(), dim=-1)[:, :, 1].cpu().tolist()
+                try:
+                    hidden = self.encoder(input_ids=ids, attention_mask=(ids != PAD_ID).long()).last_hidden_state
+                    keep = torch.softmax(self.head(hidden).float(), dim=-1)[:, :, 1].cpu().tolist()
+                except torch.OutOfMemoryError:
+                    # the GPU is shared with other models; halve the batch and retry
+                    del ids
+                    torch.cuda.empty_cache()
+                    if size == 1:
+                        raise
+                    size = max(1, size // 2)
+                    continue
                 probs.extend(row[: len(sequence)] for row, sequence in zip(keep, batch))
+                start += len(batch)
         return probs
 
 

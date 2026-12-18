@@ -52,7 +52,9 @@ train() {  # train <out> <args...>: online (CQR is downloaded once into the expe
 }
 ARMS="random,bm25,dense,cpc,provence"
 echo "$(date) cpctrain smoke"
-if train "$OUT/cpctrain/smoke" --steps 2 --accum 1 && echo "$(date) cpctrain full (132 steps)" && train "$TRAIN"; then
+if [ -f "$TRAIN/final/adapter_config.json" ]; then
+  echo "$(date) cpctrain already finished in $TRAIN, reusing it"; ARMS="$ARMS,cpcq0,cpcq"
+elif train "$OUT/cpctrain/smoke" --steps 2 --accum 1 && echo "$(date) cpctrain full (132 steps)" && train "$TRAIN"; then
   ARMS="$ARMS,cpcq0,cpcq"
 else
   echo "$(date) FAIL cpctrain: sweeping without cpcq"

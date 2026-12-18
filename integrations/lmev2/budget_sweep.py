@@ -180,10 +180,13 @@ def main():
                     start = time.perf_counter()
                     candidates = sorted(set().union(*(top_by_tokens(scores[s], units, max(budgets))
                                                       for s in ("bm25", "dense", "cpc"))))
-                    p = np.array(provence.score_units(provence_units(units, candidates), [q["question"]])[0])
-                    full = np.full(len(units), -np.inf)
-                    full[candidates] = p
-                    scores["provence"] = full
+                    try:
+                        p = np.array(provence.score_units(provence_units(units, candidates), [q["question"]])[0])
+                        full = np.full(len(units), -np.inf)
+                        full[candidates] = p
+                        scores["provence"] = full
+                    except RuntimeError as caught:  # its rows record the KeyError below and are retried
+                        print(f"  provence failed on {q['id']}: {type(caught).__name__}", flush=True)
                     extra["provence"] = {"shortlist_tokens": sum(units[i]["tokens"] for i in candidates),
                                          "answer_in_shortlist": phrase_share(render(units, metas, candidates), phrases) == 1.0,
                                          "provence_ms": round(1000 * (time.perf_counter() - start))}
