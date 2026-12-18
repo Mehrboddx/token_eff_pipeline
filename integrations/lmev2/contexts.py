@@ -110,13 +110,14 @@ def phrases_present(text: str, phrases: list[str] | None) -> bool | None:
 
 
 class CPCIndex:
-    def __init__(self, units: list[dict], preset: str = "mistral", max_seq_length: int = 6144):
+    def __init__(self, units: list[dict], preset: str = "mistral", max_seq_length: int = 6144, **model):
+        """`model` overrides the preset's base_model / lora_id / tokenizer_id (e.g. a CPC-trained Qwen)."""
         import torch
 
         from core.cpc_compressor import CPCCompressor
 
         self.torch = torch
-        self.cpc = CPCCompressor(preset=preset, max_seq_length=max_seq_length)._compressor
+        self.cpc = CPCCompressor(preset=preset, max_seq_length=max_seq_length, **model)._compressor
         texts, prefixes, groups = [], [], []
         previous = None
         for unit in units:

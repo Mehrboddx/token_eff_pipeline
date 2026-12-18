@@ -9,6 +9,8 @@ keyword (a term in under 1% of the units), the point where its keywords run out.
 
 Arms, one index build each per domain, packed and rendered as in contexts.py at every budget:
     random, bm25, dense, cpc    as in contexts.py
+    cpcq, cpcq0                 the CPC scorer with a CPC-trained newer base (integrations/cpctrain: --cpcq-base,
+                                adapter --cpcq-adapter/final) and its untrained control (--cpcq-adapter/step0)
     provence                    Provence on a shortlist (the union of the BM25, dense and CPC top units, each up
                                 to the largest budget in unit tokens), as in rerank.py
 
@@ -30,7 +32,7 @@ from integrations.amabench.data import count_tokens
 from integrations.lmev2.contexts import BM25, CPCIndex, DenseIndex, answer_phrases, pack, words
 from integrations.lmev2.data import load_questions, load_units, render
 
-ARMS = ("random", "bm25", "dense", "cpc", "provence")
+ARMS = ("random", "bm25", "dense", "cpc", "cpcq0", "cpcq", "provence")
 
 
 def phrase_share(text: str, phrases: list[str]) -> float:
@@ -108,6 +110,9 @@ def main():
     parser.add_argument("--budgets", default="4000,8000,16000,32000,64000")
     parser.add_argument("--domains", default="web,enterprise")
     parser.add_argument("--limit", type=int, default=0, help="only the first N questions of each domain")
+    parser.add_argument("--cpcq-base", default="Qwen/Qwen3-Embedding-0.6B")
+    parser.add_argument("--cpcq-adapter", default="logs_cpctrain/qwen3-emb-0.6b")
+    parser.add_argument("--cpcq-cache", default=None, help="Hugging Face cache holding --cpcq-base")
     parser.add_argument("--summary", action="store_true", help="print the summary of --out and stop")
     args = parser.parse_args()
 
@@ -147,6 +152,13 @@ def main():
             index["dense"] = DenseIndex(units)
         if "cpc" in need:
             index["cpc"] = CPCIndex(units)
+        for name, step in (("cpcq", "final"), ("cpcq0", "step0")):
+            if name in need:
+                from integrations.cpctrain.train import local_path
+
+                base = local_path(args.cpcq_base, args.cpcq_cache)
+                index[name] = CPCIndex(units, base_model=base, tokenizer_id=base,
+                                       lora_id=str(Path(args.cpcq_adapter) / step))
         print(f"{domain}: {sorted(index)} over {len(units)} units built in {time.time() - t0:.0f}s; "
               f"{len(todo)} phrase-set questions", flush=True)
         with out.open("a", encoding="utf-8") as sink:
@@ -157,7 +169,7 @@ def main():
                     scores["random"] = np.random.default_rng(zlib.crc32(q["id"].encode())).random(len(units))
                 if "bm25" in index:
                     scores["bm25"] = index["bm25"].scores(words(q["question"]))
-                for name in ("dense", "cpc"):
+                for name in ("dense", "cpc", "cpcq", "cpcq0"):
                     if name in index:
                         scores[name] = index[name].scores(q["question"])
                 extra = {}
