@@ -11,6 +11,8 @@ Arms, one index build each per domain, packed and rendered as in contexts.py at 
     random, bm25, dense, cpc    as in contexts.py
     cpcq, cpcq0                 the CPC scorer with a CPC-trained newer base (integrations/cpctrain: --cpcq-base,
                                 adapter --cpcq-adapter/final) and its untrained control (--cpcq-adapter/step0)
+    --tag T                     names the dense, cpcq and cpcq0 rows dense+T etc., so a run on another base
+                                (--dense-base, --cpcq-base) sits beside the earlier rows in the same file
     provence                    Provence on a shortlist (the union of the BM25, dense and CPC top units, each up
                                 to the largest budget in unit tokens), as in rerank.py
 
@@ -56,12 +58,12 @@ def mcnemar(b: int, c: int) -> float:
     return min(1.0, 2 * tail)
 
 
-def summary(path: Path) -> None:
+def summary(path: Path, pairs: str = "") -> None:
     rows = [r for r in map(json.loads, path.open(encoding="utf-8")) if not r["error"]]
     cell = defaultdict(dict)  # (arm, budget) -> question -> row
     for r in rows:
         cell[(r["arm"], r["budget"])][r["question_id"]] = r
-    arms = [a for a in ARMS if any(k[0] == a for k in cell)]
+    arms = [a for a in ARMS if any(k[0] == a for k in cell)] + sorted({k[0] for k in cell} - set(ARMS))
     budgets = sorted({k[1] for k in cell})
     n = len(next(iter(cell.values()))) if cell else 0
     print(f"answer in context (every phrase present), % of phrase-set questions; n = {n} per cell")
@@ -74,20 +76,22 @@ def summary(path: Path) -> None:
     for arm in arms:
         print(f"{arm:<10}" + "".join(f"{100 * np.mean([r['phrase_share'] for r in cell[(arm, b)].values()]):9.1f}"
                                      if (arm, b) in cell else f"{'-':>9}" for b in budgets))
-    print("\npaired against bm25 (answer in context; points, wins/losses, exact McNemar p):")
-    for arm in arms:
-        if arm == "bm25":
-            continue
+    print("\npaired comparisons (answer in context; points, wins/losses, exact McNemar p), against bm25 "
+          "unless named:")
+    comparisons = [(arm, "bm25") for arm in arms if arm != "bm25"]
+    comparisons += [tuple(p.split(":")) for p in pairs.split(",") if p]
+    for arm, ref in comparisons:
         parts = []
         for b in budgets:
-            base, other = cell.get(("bm25", b), {}), cell.get((arm, b), {})
+            base, other = cell.get((ref, b), {}), cell.get((arm, b), {})
             common = sorted(set(base) & set(other))
             if not common:
                 continue
             wins = sum(other[q]["answer_in_context"] and not base[q]["answer_in_context"] for q in common)
             losses = sum(base[q]["answer_in_context"] and not other[q]["answer_in_context"] for q in common)
             parts.append(f"{b}: {100 * (wins - losses) / len(common):+.1f} ({wins}/{losses}, p {mcnemar(wins, losses):.3f})")
-        print(f"  {arm:<9} " + "  ".join(parts))
+        name = arm if ref == "bm25" else f"{arm} vs {ref}"
+        print(f"  {name:<9} " + "  ".join(parts))
     bm = list(cell.get(("bm25", budgets[0]), {}).values()) if budgets else []
     if bm:
         for field, label in (("bm25_distinctive_tokens", "<1%"), ("bm25_rare_tokens", "<0.1%")):
@@ -116,15 +120,22 @@ def main():
     parser.add_argument("--cpcq-base", default="Qwen/Qwen3-Embedding-0.6B")
     parser.add_argument("--cpcq-adapter", default="logs_cpctrain/qwen3-emb-0.6b")
     parser.add_argument("--cpcq-cache", default=None, help="Hugging Face cache holding --cpcq-base")
+    parser.add_argument("--dense-base", default=None, help="base model of the dense arm (default: replay's 0.6B)")
+    parser.add_argument("--tag", default="", help="suffix of the dense, cpcq and cpcq0 rows' arm names")
     parser.add_argument("--summary", action="store_true", help="print the summary of --out and stop")
+    parser.add_argument("--pairs", default="", help="extra paired comparisons for --summary, as arm:ref,arm:ref")
     args = parser.parse_args()
 
     out = Path(args.out)
     if args.summary:
-        summary(out)
+        summary(out, args.pairs)
         return
     arms = args.arms.split(",")
     budgets = [int(b) for b in args.budgets.split(",")]
+
+    def label(arm: str) -> str:  # the arm name its rows carry
+        return arm + args.tag if arm in ("dense", "cpcq", "cpcq0") else arm
+
     questions = load_questions(Path(args.data))
     out.parent.mkdir(parents=True, exist_ok=True)
     done = set()
@@ -143,7 +154,7 @@ def main():
                         and answer_phrases(q)), key=lambda q: q["id"])
         if args.limit:
             items = items[:args.limit]
-        todo = [q for q in items if any((q["id"], a, b) not in done for a in arms for b in budgets)]
+        todo = [q for q in items if any((q["id"], label(a), b) not in done for a in arms for b in budgets)]
         if not todo:
             continue
         t0 = time.time()
@@ -152,7 +163,12 @@ def main():
         if "bm25" in need:
             index["bm25"] = BM25([words(u["text"]) for u in units])
         if "dense" in need:
-            index["dense"] = DenseIndex(units)
+            if args.dense_base:
+                from integrations.cpctrain.train import local_path
+
+                index["dense"] = DenseIndex(units, model=local_path(args.dense_base, args.cpcq_cache))
+            else:
+                index["dense"] = DenseIndex(units)
         if "cpc" in need:
             index["cpc"] = CPCIndex(units)
         for name, step in (("cpcq", "final"), ("cpcq0", "step0")):
@@ -197,9 +213,9 @@ def main():
                                                                             share=0.001)}
                 for arm in arms:
                     for budget in budgets:
-                        if (q["id"], arm, budget) in done:
+                        if (q["id"], label(arm), budget) in done:
                             continue
-                        row = {"question_id": q["id"], "domain": domain, "arm": arm, "budget": budget, "error": "",
+                        row = {"question_id": q["id"], "domain": domain, "arm": label(arm), "budget": budget, "error": "",
                                **extra.get(arm, {})}
                         try:
                             kept = [i for i in pack(units, metas, scores[arm], budget) if np.isfinite(scores[arm][i])]

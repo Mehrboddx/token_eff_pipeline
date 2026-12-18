@@ -102,7 +102,7 @@ class Dense:
     """Qwen3-Embedding-0.6B: last-token pooling, the query with its instruction, unit embeddings cached by
     text (the two sides and the sizes of a pair share almost all of their units)."""
 
-    def __init__(self, device: str = "cuda:0", task: str = DENSE_TASK):
+    def __init__(self, device: str = "cuda:0", task: str = DENSE_TASK, model: str = DENSE_MODEL):
         import os
 
         import torch
@@ -110,8 +110,10 @@ class Dense:
 
         cache = os.environ.get("DENSE_CACHE")  # a cache this experiment owns (the shared one is read-only here)
         self.torch, self.device = torch, device
-        self.tok = AutoTokenizer.from_pretrained(DENSE_MODEL, padding_side="left", cache_dir=cache)
-        self.model = AutoModel.from_pretrained(DENSE_MODEL, dtype=torch.float16, cache_dir=cache).to(device).eval()
+        # fp16 as in every earlier run of the 0.6B; bf16 for larger bases, whose activations can overflow fp16
+        dtype = torch.float16 if model == DENSE_MODEL else torch.bfloat16
+        self.tok = AutoTokenizer.from_pretrained(model, padding_side="left", cache_dir=cache)
+        self.model = AutoModel.from_pretrained(model, dtype=dtype, cache_dir=cache).to(device).eval()
         self.cache: dict[str, object] = {}
         self.task = task
 

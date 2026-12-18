@@ -145,13 +145,13 @@ class CPCIndex:
 
 
 class DenseIndex:
-    def __init__(self, units: list[dict]):
+    def __init__(self, units: list[dict], **model):
         import torch
 
         from integrations.replay.contexts import Dense
 
         self.torch = torch
-        self.dense = Dense(task=RAG_INSTRUCTION)
+        self.dense = Dense(task=RAG_INSTRUCTION, **model)
         self.matrix = self.dense.embed([u["text"] for u in units])
 
     def scores(self, query: str) -> np.ndarray:
