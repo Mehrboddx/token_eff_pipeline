@@ -47,6 +47,7 @@ train() {  # train <out> <args...>: online (CQR is downloaded once into the expe
   docker run --rm --name lmev2_cpctrain --gpus '"device=1"' --cpus 4 --user "$(id -u):$(id -g)" \
     -v "$PWD/logs_lmev2:/app/logs_lmev2" -v "$PWD/third_party/replay-hf:/hf2" -e HF_HOME=/hf2 -e HOME=/tmp \
     -e HF_TOKEN -e PYTHONUNBUFFERED=1 -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    -e USER="$(id -un)" -e LOGNAME="$(id -un)" -e TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor -e TRITON_CACHE_DIR=/tmp/triton \
     --entrypoint python longmemeval-eval -m integrations.cpctrain.train --cache /hf2 --out "$o" "$@"
 }
 ARMS="random,bm25,dense,cpc,provence"

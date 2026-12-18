@@ -90,10 +90,13 @@ def summary(path: Path) -> None:
         print(f"  {arm:<9} " + "  ".join(parts))
     bm = list(cell.get(("bm25", budgets[0]), {}).values()) if budgets else []
     if bm:
-        d = np.array([r["bm25_distinctive_tokens"] for r in bm])
-        print(f"\nBM25 distinctive-keyword units (a query term in <1% of units), unit tokens per question: "
-              f"median {np.median(d):.0f}, quartiles {np.percentile(d, 25):.0f}-{np.percentile(d, 75):.0f}; "
-              + ", ".join(f"under {b}: {100 * np.mean(d < b):.0f}%" for b in budgets))
+        for field, label in (("bm25_distinctive_tokens", "<1%"), ("bm25_rare_tokens", "<0.1%")):
+            d = np.array([r.get(field, np.nan) for r in bm], dtype=float)
+            if np.isnan(d).all():
+                continue
+            print(f"\nBM25 keyword units (a query term in {label} of units), unit tokens per question: "
+                  f"median {np.nanmedian(d):.0f}, quartiles {np.nanpercentile(d, 25):.0f}-{np.nanpercentile(d, 75):.0f}; "
+                  + ", ".join(f"under {b}: {100 * np.nanmean(d < b):.0f}%" for b in budgets))
     shortlist = [r for (a, _), qs in cell.items() if a == "provence" for r in qs.values()]
     if shortlist:
         print(f"provence shortlist: answer in it {100 * np.mean([r['answer_in_shortlist'] for r in shortlist]):.1f}%, "
@@ -186,7 +189,9 @@ def main():
                                          "provence_ms": round(1000 * (time.perf_counter() - start))}
                 if "bm25" in index:
                     extra["bm25"] = {"bm25_distinctive_tokens": distinctive_tokens(index["bm25"], units,
-                                                                                   words(q["question"]))}
+                                                                                   words(q["question"])),
+                                     "bm25_rare_tokens": distinctive_tokens(index["bm25"], units, words(q["question"]),
+                                                                            share=0.001)}
                 for arm in arms:
                     for budget in budgets:
                         if (q["id"], arm, budget) in done:
