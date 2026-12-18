@@ -9,6 +9,11 @@ in the harness. The two LLM-judged types (abstention and gotchas, judged by GPT-
 stored but not scored here (judged=False); questions with a screenshot are left out.
 
     python -m integrations.lmev2.read --contexts logs_lmev2/contexts.jsonl --out logs_lmev2/answers.jsonl
+
+Rows of the budget sweep (budget_sweep.py, several budgets per arm): --budgets 16000,32000 keeps those budgets,
+and each answer's arm is named arm/16k (score.py then pairs arms at the same budget).
+
+    python -m integrations.lmev2.read --contexts logs_lmev2/budget/kept4b.jsonl --budgets 16000 --arms bm25,cpcq@4b
 """
 
 import argparse
@@ -78,6 +83,7 @@ def main():
     parser.add_argument("--contexts", default="logs_lmev2/contexts.jsonl")
     parser.add_argument("--out", default="logs_lmev2/answers.jsonl")
     parser.add_argument("--arms", default="")
+    parser.add_argument("--budgets", default="", help="budget sweep rows: these budgets, arms named arm/16k")
     parser.add_argument("--max-new", type=int, default=2048)
     parser.add_argument("--show", type=int, default=0, help="print this many prompts and stop (no model)")
     args = parser.parse_args()
@@ -86,8 +92,11 @@ def main():
     prompts = system_prompts(Path(args.repo))
     qa = metrics(Path(args.repo))
     arms = set(args.arms.split(",")) if args.arms else None
+    budgets = {int(b) for b in args.budgets.split(",")} if args.budgets else None
     rows = [r for r in map(json.loads, Path(args.contexts).open(encoding="utf-8"))
-            if not r["error"] and (arms is None or r["arm"] in arms)]
+            if not r["error"] and (arms is None or r["arm"] in arms) and (budgets is None or r["budget"] in budgets)]
+    if budgets is not None:
+        rows = [{**r, "arm": f"{r['arm']}/{r['budget'] // 1000}k"} for r in rows]
     out = Path(args.out)
     done = set()
     if out.exists():

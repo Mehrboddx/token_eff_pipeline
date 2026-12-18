@@ -15,12 +15,19 @@ Arms, one index build each per domain, packed and rendered as in contexts.py at 
                                 (--dense-base, --cpcq-base) sits beside the earlier rows in the same file
     provence                    Provence on a shortlist (the union of the BM25, dense and CPC top units, each up
                                 to the largest budget in unit tokens), as in rerank.py
+    provence-A+B                Provence on the union of the top units of the named rankers (e.g.
+                                provence-bm25+dense+cpcq); its rows are named with the rankers' row names
+
+Each ranker scores every question, then leaves the GPU before the next one loads (Provence loads last). Rows keep
+the excerpt's unit ids ("kept"), so the reader (read.py --by-budget) can answer from them.
 
     python -m integrations.lmev2.budget_sweep --units logs_lmev2/units --out logs_lmev2/budget/rows.jsonl
     python -m integrations.lmev2.budget_sweep --out logs_lmev2/budget/rows.jsonl --summary
+    python -m integrations.lmev2.budget_sweep --out a.jsonl,b.jsonl --summary    (rows of both files)
 """
 
 import argparse
+import gc
 import json
 import math
 import time
@@ -35,6 +42,21 @@ from integrations.lmev2.contexts import BM25, CPCIndex, DenseIndex, answer_phras
 from integrations.lmev2.data import load_questions, load_units, render
 
 ARMS = ("random", "bm25", "dense", "cpc", "cpcq0", "cpcq", "provence")
+RANKERS = ("bm25", "dense", "cpc", "cpcq", "cpcq0")
+SHORTLIST = ("bm25", "dense", "cpc")  # the plain provence arm's
+
+
+def sources(arm: str) -> tuple[str, ...]:
+    """The rankers whose top units form a Provence arm's shortlist (none for other arms)."""
+    if arm == "provence":
+        return SHORTLIST
+    if arm.startswith("provence-"):
+        names = tuple(arm.split("-", 1)[1].split("+"))
+        unknown = set(names) - set(RANKERS)
+        if unknown or not names:
+            raise ValueError(f"{arm}: shortlist rankers must be among {RANKERS}")
+        return names
+    return ()
 
 
 def phrase_share(text: str, phrases: list[str]) -> float:
@@ -58,24 +80,26 @@ def mcnemar(b: int, c: int) -> float:
     return min(1.0, 2 * tail)
 
 
-def summary(path: Path, pairs: str = "") -> None:
-    rows = [r for r in map(json.loads, path.open(encoding="utf-8")) if not r["error"]]
-    cell = defaultdict(dict)  # (arm, budget) -> question -> row
-    for r in rows:
-        cell[(r["arm"], r["budget"])][r["question_id"]] = r
+def summary(paths: str, pairs: str = "") -> None:
+    cell = defaultdict(dict)  # (arm, budget) -> question -> row; a later file's row replaces an earlier one
+    for path in paths.split(","):
+        for r in map(json.loads, Path(path).open(encoding="utf-8")):
+            if not r["error"]:
+                cell[(r["arm"], r["budget"])][r["question_id"]] = r
     arms = [a for a in ARMS if any(k[0] == a for k in cell)] + sorted({k[0] for k in cell} - set(ARMS))
     budgets = sorted({k[1] for k in cell})
     n = len(next(iter(cell.values()))) if cell else 0
+    width = max([10] + [len(a) + 2 for a in arms])
     print(f"answer in context (every phrase present), % of phrase-set questions; n = {n} per cell")
-    print(f"{'arm':<10}" + "".join(f"{b:>9}" for b in budgets))
+    print(f"{'arm':<{width}}" + "".join(f"{b:>9}" for b in budgets))
     for arm in arms:
-        print(f"{arm:<10}" + "".join(f"{100 * np.mean([r['answer_in_context'] for r in cell[(arm, b)].values()]):9.1f}"
-                                     if (arm, b) in cell else f"{'-':>9}" for b in budgets))
+        print(f"{arm:<{width}}" + "".join(f"{100 * np.mean([r['answer_in_context'] for r in cell[(arm, b)].values()]):9.1f}"
+                                          if (arm, b) in cell else f"{'-':>9}" for b in budgets))
     print("\nshare of answer phrases present, mean %")
-    print(f"{'arm':<10}" + "".join(f"{b:>9}" for b in budgets))
+    print(f"{'arm':<{width}}" + "".join(f"{b:>9}" for b in budgets))
     for arm in arms:
-        print(f"{arm:<10}" + "".join(f"{100 * np.mean([r['phrase_share'] for r in cell[(arm, b)].values()]):9.1f}"
-                                     if (arm, b) in cell else f"{'-':>9}" for b in budgets))
+        print(f"{arm:<{width}}" + "".join(f"{100 * np.mean([r['phrase_share'] for r in cell[(arm, b)].values()]):9.1f}"
+                                          if (arm, b) in cell else f"{'-':>9}" for b in budgets))
     print("\npaired comparisons (answer in context; points, wins/losses, exact McNemar p), against bm25 "
           "unless named:")
     comparisons = [(arm, "bm25") for arm in arms if arm != "bm25"]
@@ -101,10 +125,13 @@ def summary(path: Path, pairs: str = "") -> None:
             print(f"\nBM25 keyword units (a query term in {label} of units), unit tokens per question: "
                   f"median {np.nanmedian(d):.0f}, quartiles {np.nanpercentile(d, 25):.0f}-{np.nanpercentile(d, 75):.0f}; "
                   + ", ".join(f"under {b}: {100 * np.nanmean(d < b):.0f}%" for b in budgets))
-    shortlist = [r for (a, _), qs in cell.items() if a == "provence" for r in qs.values()]
-    if shortlist:
-        print(f"provence shortlist: answer in it {100 * np.mean([r['answer_in_shortlist'] for r in shortlist]):.1f}%, "
-              f"median {np.median([r['shortlist_tokens'] for r in shortlist]):.0f} unit tokens")
+    for arm in arms:
+        if not arm.startswith("provence"):
+            continue
+        shortlist = [r for b in budgets[:1] for r in cell.get((arm, b), {}).values()]
+        if shortlist:
+            print(f"{arm} shortlist: answer in it {100 * np.mean([r['answer_in_shortlist'] for r in shortlist]):.1f}%, "
+                  f"median {np.median([r['shortlist_tokens'] for r in shortlist]):.0f} unit tokens")
 
 
 def main():
@@ -122,19 +149,25 @@ def main():
     parser.add_argument("--cpcq-cache", default=None, help="Hugging Face cache holding --cpcq-base")
     parser.add_argument("--dense-base", default=None, help="base model of the dense arm (default: replay's 0.6B)")
     parser.add_argument("--tag", default="", help="suffix of the dense, cpcq and cpcq0 rows' arm names")
-    parser.add_argument("--summary", action="store_true", help="print the summary of --out and stop")
+    parser.add_argument("--summary", action="store_true", help="print the summary of --out (a comma list) and stop")
     parser.add_argument("--pairs", default="", help="extra paired comparisons for --summary, as arm:ref,arm:ref")
     args = parser.parse_args()
 
-    out = Path(args.out)
     if args.summary:
-        summary(out, args.pairs)
+        summary(args.out, args.pairs)
         return
+    out = Path(args.out)
     arms = args.arms.split(",")
     budgets = [int(b) for b in args.budgets.split(",")]
 
     def label(arm: str) -> str:  # the arm name its rows carry
-        return arm + args.tag if arm in ("dense", "cpcq", "cpcq0") else arm
+        if arm in ("dense", "cpcq", "cpcq0"):
+            return arm + args.tag
+        if arm == "provence" and not args.tag:
+            return arm
+        if sources(arm):
+            return "provence-" + "+".join(label(s) for s in sources(arm))
+        return arm
 
     questions = load_questions(Path(args.data))
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -143,7 +176,7 @@ def main():
         done = {(r["question_id"], r["arm"], r["budget"]) for r in map(json.loads, out.open(encoding="utf-8"))
                 if not r["error"]}
     provence = None
-    if "provence" in arms:
+    if any(sources(a) for a in arms):
         from core.provence import ProvenceCompressor
         from integrations.lmev2.rerank import provence_units, top_by_tokens
 
@@ -157,60 +190,63 @@ def main():
         todo = [q for q in items if any((q["id"], label(a), b) not in done for a in arms for b in budgets)]
         if not todo:
             continue
-        t0 = time.time()
-        need = set(arms) | ({"bm25", "dense", "cpc"} if "provence" in arms else set())
-        index = {}
-        if "bm25" in need:
-            index["bm25"] = BM25([words(u["text"]) for u in units])
-        if "dense" in need:
-            if args.dense_base:
-                from integrations.cpctrain.train import local_path
-
-                index["dense"] = DenseIndex(units, model=local_path(args.dense_base, args.cpcq_cache))
+        need = [r for r in RANKERS if r in arms or any(r in sources(a) for a in arms)]
+        ranked = {}  # ranker -> one score array per question of todo
+        for name in need:  # one model on the GPU at a time
+            t0 = time.time()
+            if name == "bm25":
+                index = BM25([words(u["text"]) for u in units])
+                ranked[name] = [index.scores(words(q["question"])) for q in todo]
+                keywords = [(distinctive_tokens(index, units, words(q["question"])),
+                             distinctive_tokens(index, units, words(q["question"]), share=0.001)) for q in todo]
             else:
-                index["dense"] = DenseIndex(units)
-        if "cpc" in need:
-            index["cpc"] = CPCIndex(units)
-        for name, step in (("cpcq", "final"), ("cpcq0", "step0")):
-            if name in need:
                 from integrations.cpctrain.train import local_path
 
-                base = local_path(args.cpcq_base, args.cpcq_cache)
-                index[name] = CPCIndex(units, base_model=base, tokenizer_id=base,
-                                       lora_id=str(Path(args.cpcq_adapter) / step))
-        print(f"{domain}: {sorted(index)} over {len(units)} units built in {time.time() - t0:.0f}s; "
-              f"{len(todo)} phrase-set questions", flush=True)
+                if name == "dense":
+                    index = (DenseIndex(units, model=local_path(args.dense_base, args.cpcq_cache)) if args.dense_base
+                             else DenseIndex(units))
+                elif name == "cpc":
+                    index = CPCIndex(units)
+                else:
+                    base = local_path(args.cpcq_base, args.cpcq_cache)
+                    index = CPCIndex(units, base_model=base, tokenizer_id=base,
+                                     lora_id=str(Path(args.cpcq_adapter) / ("final" if name == "cpcq" else "step0")))
+                ranked[name] = [index.scores(q["question"]) for q in todo]
+            del index
+            gc.collect()
+            if name != "bm25":
+                import torch
+
+                torch.cuda.empty_cache()
+            print(f"{domain}: {label(name)} ranked {len(todo)} phrase-set questions over {len(units)} units "
+                  f"in {time.time() - t0:.0f}s", flush=True)
+        t0 = time.time()
         with out.open("a", encoding="utf-8") as sink:
             for count, q in enumerate(todo, 1):
                 phrases = answer_phrases(q)
-                scores = {}
+                scores = {name: ranked[name][count - 1] for name in ranked}
                 if "random" in arms:
                     scores["random"] = np.random.default_rng(zlib.crc32(q["id"].encode())).random(len(units))
-                if "bm25" in index:
-                    scores["bm25"] = index["bm25"].scores(words(q["question"]))
-                for name in ("dense", "cpc", "cpcq", "cpcq0"):
-                    if name in index:
-                        scores[name] = index[name].scores(q["question"])
                 extra = {}
-                if provence is not None:
+                for arm in arms:
+                    if not sources(arm) or all((q["id"], label(arm), b) in done for b in budgets):
+                        continue
                     start = time.perf_counter()
                     candidates = sorted(set().union(*(top_by_tokens(scores[s], units, max(budgets))
-                                                      for s in ("bm25", "dense", "cpc"))))
+                                                      for s in sources(arm))))
                     try:
                         p = np.array(provence.score_units(provence_units(units, candidates), [q["question"]])[0])
                         full = np.full(len(units), -np.inf)
                         full[candidates] = p
-                        scores["provence"] = full
+                        scores[arm] = full
                     except RuntimeError as caught:  # its rows record the KeyError below and are retried
-                        print(f"  provence failed on {q['id']}: {type(caught).__name__}", flush=True)
-                    extra["provence"] = {"shortlist_tokens": sum(units[i]["tokens"] for i in candidates),
-                                         "answer_in_shortlist": phrase_share(render(units, metas, candidates), phrases) == 1.0,
-                                         "provence_ms": round(1000 * (time.perf_counter() - start))}
-                if "bm25" in index:
-                    extra["bm25"] = {"bm25_distinctive_tokens": distinctive_tokens(index["bm25"], units,
-                                                                                   words(q["question"])),
-                                     "bm25_rare_tokens": distinctive_tokens(index["bm25"], units, words(q["question"]),
-                                                                            share=0.001)}
+                        print(f"  {label(arm)} failed on {q['id']}: {type(caught).__name__}", flush=True)
+                    extra[arm] = {"shortlist_tokens": sum(units[i]["tokens"] for i in candidates),
+                                  "answer_in_shortlist": phrase_share(render(units, metas, candidates), phrases) == 1.0,
+                                  "provence_ms": round(1000 * (time.perf_counter() - start))}
+                if "bm25" in ranked:
+                    extra["bm25"] = {"bm25_distinctive_tokens": keywords[count - 1][0],
+                                     "bm25_rare_tokens": keywords[count - 1][1]}
                 for arm in arms:
                     for budget in budgets:
                         if (q["id"], label(arm), budget) in done:
@@ -222,15 +258,15 @@ def main():
                             text = render(units, metas, kept)
                             share = phrase_share(text, phrases)
                             row.update(tokens=count_tokens(text), units_kept=len(kept),
-                                       answer_in_context=share == 1.0, phrase_share=share)
+                                       answer_in_context=share == 1.0, phrase_share=share, kept=kept)
                         except Exception as caught:  # recorded, and retried on the next run
                             row["error"] = f"{type(caught).__name__}: {caught}"[:500]
                         sink.write(json.dumps(row) + "\n")
                 sink.flush()
                 if count % 25 == 0:
                     print(f"  [{count}/{len(todo)}] {time.time() - t0:.0f}s", flush=True)
-        del index
-    summary(out)
+        del ranked
+    summary(args.out)
 
 
 if __name__ == "__main__":

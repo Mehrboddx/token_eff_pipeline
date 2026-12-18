@@ -6,6 +6,9 @@ the exact McNemar p. Also: memory tokens, reader prompt tokens, query time (medi
 of each arm's index, and how often every answer phrase is in the context (phrase-set questions only).
 
     python -m integrations.lmev2.score --contexts logs_lmev2/contexts.jsonl --answers logs_lmev2/answers.jsonl
+
+Answers to budget sweep rows (read.py --budgets, arms named arm/16k): --by-budget pairs each arm against the
+baseline at the same budget; --pairs arm:ref,... adds comparisons (names without the budget).
 """
 
 import argparse
@@ -33,9 +36,14 @@ def main():
     parser.add_argument("--answers", default="logs_lmev2/answers.jsonl")
     parser.add_argument("--baseline", default="bm25")
     parser.add_argument("--resamples", type=int, default=10000)
+    parser.add_argument("--by-budget", action="store_true", help="answers to budget sweep rows (arm/16k)")
+    parser.add_argument("--pairs", default="", help="extra comparisons, arm:ref,...")
     args = parser.parse_args()
 
-    contexts = {(r["question_id"], r["arm"]): r
+    def name(r: dict) -> str:
+        return f"{r['arm']}/{r['budget'] // 1000}k" if args.by_budget else r["arm"]
+
+    contexts = {(r["question_id"], name(r)): r
                 for r in map(json.loads, Path(args.contexts).open(encoding="utf-8")) if not r["error"]}
     answers = [r for r in map(json.loads, Path(args.answers).open(encoding="utf-8")) if not r["error"]]
     index_path = Path(args.contexts).parent / "index.jsonl"
@@ -47,9 +55,10 @@ def main():
         rows = [r for r in answers if r.get("judged") and (scope == "all" or r["domain"] == scope)]
         if not rows:
             continue
-        print(f"\n=== {scope}: deterministically scored questions; memory budget "
-              f"{next(iter(contexts.values()))['budget']} cl100k tokens ===")
-        print(f"{'arm':<8} {'n':>4} {'acc':>6} {'answer in ctx':>13} {'mem tok':>7} {'prompt':>7} {'q ms p50':>8} {'p95':>7}")
+        budget = "in the arm names" if args.by_budget else f"{next(iter(contexts.values()))['budget']}"
+        width = max([8] + [len(a) for a in arms])
+        print(f"\n=== {scope}: deterministically scored questions; memory budget {budget} cl100k tokens ===")
+        print(f"{'arm':<{width}} {'n':>4} {'acc':>6} {'answer in ctx':>13} {'mem tok':>7} {'prompt':>7} {'q ms p50':>8} {'p95':>7}")
         for arm in arms:
             cell = [r for r in rows if r["arm"] == arm]
             if not cell:
@@ -57,26 +66,31 @@ def main():
             ctx = [contexts.get((r["question_id"], arm), {}) for r in cell]
             present = [c.get("answer_in_context") for c in ctx if c.get("answer_in_context") is not None]
             ms = [c["query_ms"] for c in ctx if c.get("query_ms") is not None]
-            print(f"{arm:<8} {len(cell):>4} {pct(sum(r['correct'] for r in cell) / len(cell)):>6} "
+            print(f"{arm:<{width}} {len(cell):>4} {pct(sum(r['correct'] for r in cell) / len(cell)):>6} "
                   f"{pct(sum(present) / len(present)) if present else '    -':>13} "
                   f"{sum(r['memory_tokens'] for r in cell) / len(cell):>7.0f} "
                   f"{sum(r['prompt_tokens'] for r in cell) / len(cell):>7.0f} "
                   f"{quantile(ms, 0.5):>8.0f} {quantile(ms, 0.95):>7.0f}")
         questions = {r["question_id"] for r in rows}
-        base = {q: correct[(q, args.baseline)] for q in questions if (q, args.baseline) in correct}
-        if base:
-            print(f"paired against {args.baseline} (points, 95% bootstrap CI, exact McNemar p):")
-            for arm in arms:
-                if arm == args.baseline:
-                    continue
-                common = sorted(q for q in base if (q, arm) in correct)
-                if not common:
-                    continue
-                diffs = [int(correct[(q, arm)]) - int(base[q]) for q in common]
-                lo, hi = bootstrap(diffs, args.resamples)
-                b, c = diffs.count(1), diffs.count(-1)
-                print(f"  {arm:<8} n {len(common):>4}  {100 * sum(diffs) / len(common):+6.1f}  "
-                      f"[{100 * lo:+6.1f}, {100 * hi:+6.1f}]  wins {b:>3} losses {c:>3}  p {mcnemar(b, c):.3f}")
+
+        def suffix(arm: str) -> str:
+            return "/" + arm.rsplit("/", 1)[1] if args.by_budget else ""
+
+        comparisons = [(arm, args.baseline + suffix(arm)) for arm in arms if arm != args.baseline + suffix(arm)]
+        for pair in filter(None, args.pairs.split(",")):
+            left, right = pair.split(":")
+            comparisons += [(arm, right + suffix(arm)) for arm in arms if arm == left + suffix(arm)]
+        print(f"paired against {args.baseline} unless named (points, 95% bootstrap CI, exact McNemar p):")
+        for arm, ref in comparisons:
+            common = sorted(q for q in questions if (q, arm) in correct and (q, ref) in correct)
+            if not common:
+                continue
+            diffs = [int(correct[(q, arm)]) - int(correct[(q, ref)]) for q in common]
+            lo, hi = bootstrap(diffs, args.resamples)
+            b, c = diffs.count(1), diffs.count(-1)
+            title = arm if ref == args.baseline + suffix(arm) else f"{arm} vs {ref}"
+            print(f"  {title:<{width}} n {len(common):>4}  {100 * sum(diffs) / len(common):+6.1f}  "
+                  f"[{100 * lo:+6.1f}, {100 * hi:+6.1f}]  wins {b:>3} losses {c:>3}  p {mcnemar(b, c):.3f}")
         by_type = defaultdict(lambda: defaultdict(list))
         for r in rows:
             by_type[r["question_type"]][r["arm"]].append(r["correct"])
