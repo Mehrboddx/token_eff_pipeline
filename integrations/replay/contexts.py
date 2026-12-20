@@ -6,6 +6,8 @@
     bm25        units ranked by BM25 (Okapi, word tokens) against the event
     dense       units ranked by cosine similarity to the event, Qwen3-Embedding-0.6B (GPU)
     cpc         units ranked by CPC-Mistral: the compressor service's /score with Provence weight 0
+    cpcq*       the same with a CPC-trained newer base loaded by the service (compress_server --cpc-base,
+                --cpc-lora), e.g. cpcq4b for Qwen3-Embedding-4B
     cpc_fusion  CPC + Provence fused at the service's weight (the secondary scorer comparison)
     provence    Provence alone (the service's /score with Provence weight 1): the control that says whether
                 a cpc_fusion gain comes from CPC or from Provence
@@ -156,6 +158,8 @@ def arm_scores(arm: str, fixture: dict, side: str, units: list, query: str, url:
         return dense.scores(query, [u.text for u in units])
     records = side_records(fixture, side)
     selection = {"cpc": {"provence_weight": 0.0}, "provence": {"provence_weight": 1.0}}.get(arm, {})
+    if arm.startswith("cpcq"):
+        selection = {"provence_weight": 0.0}
     scores = service_scores(url, records, query, selection)
     if len(scores) != len(units):
         raise RuntimeError(f"service returned {len(scores)} units, expected {len(units)}")

@@ -114,7 +114,7 @@ def units_with_indents(entries, count_tokens, min_words: int = 4, max_words: int
 
 
 class Compressor:
-    def __init__(self, weight: float, cpc_preset: str, max_seq_length: int):
+    def __init__(self, weight: float, cpc_preset: str, max_seq_length: int, cpc_model: dict | None = None):
         from eval.longmemeval import build_tokenwise
 
         self.tokenwise: Any = build_tokenwise(
@@ -122,6 +122,7 @@ class Compressor:
             cpc_preset=cpc_preset,
             cpc_max_seq_length=max_seq_length,
             selection=SelectionConfig(provence_weight=weight),
+            cpc_model=cpc_model,
         )
         self.lock = threading.Lock()  # one GPU, one request at a time
 
@@ -247,9 +248,18 @@ def main():
     parser.add_argument("--weight", type=float, default=0.25, help="Provence fusion weight")
     parser.add_argument("--cpc-preset", default="mistral")
     parser.add_argument("--cpc-max-seq-length", type=int, default=6144)
+    parser.add_argument("--cpc-base", default=None, help="another CPC base model (e.g. Qwen/Qwen3-Embedding-4B)")
+    parser.add_argument("--cpc-lora", default=None, help="the CPC LoRA adapter trained for --cpc-base")
+    parser.add_argument("--cpc-cache", default=None, help="Hugging Face cache holding --cpc-base")
     args = parser.parse_args()
 
-    compressor = Compressor(args.weight, args.cpc_preset, args.cpc_max_seq_length)
+    cpc_model = None
+    if args.cpc_base:
+        from integrations.cpctrain.train import local_path
+
+        base = local_path(args.cpc_base, args.cpc_cache)
+        cpc_model = {"base_model": base, "tokenizer_id": base, "lora_id": args.cpc_lora}
+    compressor = Compressor(args.weight, args.cpc_preset, args.cpc_max_seq_length, cpc_model)
     # Load both scorers before accepting requests, so the first agent call is not a 60 s model load.
     warmup = "\n".join(f"Line {i} of the warm-up text for the scorers." for i in range(300))
     compressor.compress({"entries": [{"role": "user", "text": warmup}], "budget": 50, "query": "line 7"})

@@ -292,7 +292,9 @@ def build_tokenwise(
     dycp=None,
     provence=None,
     cpc_ablate=(),
+    cpc_model=None,
 ):
+    """`cpc_model` overrides the CPC preset's base_model / lora_id / tokenizer_id (e.g. a CPC-trained Qwen)."""
     if compressor == "none":
         return None
 
@@ -315,11 +317,15 @@ def build_tokenwise(
 
         def factory():
             return CPCCompressor(
-                preset=cpc_preset, max_seq_length=cpc_max_seq_length, attention=cpc_attention, **encoder
+                preset=cpc_preset, max_seq_length=cpc_max_seq_length, attention=cpc_attention, **encoder,
+                **(cpc_model or {}),
             )
 
+        key = cpc_cache_key(cpc_preset, cpc_max_seq_length, cpc_attention, **encoder)
+        if cpc_model:
+            key += "-" + "-".join(Path(str(v)).name for _, v in sorted(cpc_model.items()))
         model = (
-            CachedScorer(factory, score_cache, cpc_cache_key(cpc_preset, cpc_max_seq_length, cpc_attention, **encoder))
+            CachedScorer(factory, score_cache, key)
             if score_cache
             else factory()
         )

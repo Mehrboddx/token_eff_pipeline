@@ -106,9 +106,12 @@ for task in json.load(open('dataset/subsets/flash.json'))['tasks']:
     ;;
   server)
     docker rm -f cpc-compress >/dev/null 2>&1 || true
+    # CPC_SERVER_FLAGS (extra docker flags, e.g. mounts) and CPC_SERVER_ARGS (e.g. --cpc-base ... --cpc-lora ...)
+    # load another CPC model; both empty by default
     docker run -d --name cpc-compress --label cpc-cb=1 --gpus "device=$GPU" -p "127.0.0.1:$CPC_PORT:8765" \
-      -v "$HOME/.cache/huggingface:/root/.cache/huggingface" -e HF_TOKEN \
-      --entrypoint python longmemeval-eval -m integrations.cooperbench.compress_server --host 0.0.0.0 --port 8765
+      -v "$HOME/.cache/huggingface:/root/.cache/huggingface" -e HF_TOKEN ${CPC_SERVER_FLAGS:-} \
+      --entrypoint python longmemeval-eval -m integrations.cooperbench.compress_server --host 0.0.0.0 --port 8765 \
+      ${CPC_SERVER_ARGS:-}
     for _ in $(seq 1 120); do
       curl -sf "http://127.0.0.1:$CPC_PORT/health" >/dev/null && { echo "compressor ready"; exit 0; }
       sleep 5
