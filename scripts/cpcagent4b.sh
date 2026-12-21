@@ -1,7 +1,8 @@
 #!/bin/bash
 # CPC's recipe on Qwen3-Embedding-4B with agent data: half CQR (as cpcq@4b), half next-decision examples from
 # coding-agent runs (integrations/cpctrain/agentic.py, nebius/SWE-agent-trajectories). Then the same tests as
-# cpcq@4b, against bm25 and cpcq@4b only. GPU 1 only, one job at a time:
+# cpcq@4b, against bm25 and cpcq@4b only. GPU 1 only, one job at a time; GPU 1 is shared, so the GPU steps start
+# only after it has been idle for 30 minutes straight (the data step runs on the CPU at once):
 #   1. build the agent examples (CPU; all 12 shards, 2 runs per issue, 4224 train rows kept, as many as CQR has);
 #   2. a 2-step training smoke, then 264 steps (one pass over CQR + agent rows, micro 2 x accum 16 as cpcq@4b);
 #   3. the LongMemEval-V2 budget sweep of the new scorer (cpcq@4bagent) beside bm25 and cpcq@4b (kept4b.jsonl);
@@ -22,13 +23,17 @@ ROWS="$OUT/kept4b.jsonl"
 
 while pgrep -f "replay_queue.sh|replay_add_arm.sh|lmev2_queue.sh|cpcq4b.sh|cpcq4b_next.sh|replay_cpcq4b.sh" >/dev/null \
     || docker ps --format '{{.Names}}' | grep -qE '^(cpc-compress|amabench_local_|squeez_eval|replay_|lmev2_)'; do sleep 120; done
-used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 1)
-for _ in $(seq 1 72); do
-  [ -n "$used" ] && [ "$used" -lt 2000 ] && break
-  echo "$(date) GPU1 busy or unavailable (${used:-nvidia-smi failed}), waiting"; sleep 300
-  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 1)
-done
-[ -n "$used" ] && [ "$used" -lt 2000 ] || { echo "$(date) GPU1 still busy or unavailable, giving up"; exit 1; }
+wait_gpu() {  # GPU 1 shared with others: start only after it has been idle (< 2 GB used) for 30 minutes straight
+  idle=0
+  for _ in $(seq 1 576); do  # at most 48 hours
+    used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 1)
+    if [ -n "$used" ] && [ "$used" -lt 2000 ]; then idle=$((idle + 1)); else idle=0; fi
+    [ "$idle" -ge 6 ] && { echo "$(date) GPU1 idle for 30 minutes, starting"; return 0; }
+    [ "$idle" -eq 0 ] && echo "$(date) GPU1 in use (${used:-nvidia-smi failed} MiB), waiting"
+    sleep 300
+  done
+  echo "$(date) GPU1 not idle for 30 minutes within 48 hours, giving up"; return 1
+}
 
 lme() {  # lme <name> <gpu: yes|no> <module> <args...>
   name=$1; gpu=$2; shift 2
@@ -67,6 +72,7 @@ else
     --out "$DATA" || { echo "$(date) FAIL agentic data"; exit 1; }
 fi
 
+wait_gpu || exit 1
 echo "$(date) 2. training smoke, then $STEPS steps"
 online cpctrain yes integrations.cpctrain.train --cache /hf2 --out "$OUT/cpctrain/smoke4bagent" --base "$BASE" \
   --extra "$DATA" --extra-val 16 --steps 2 --micro 2 --accum 1 || { echo "$(date) FAIL training smoke"; exit 1; }
