@@ -159,7 +159,7 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
-    import pandas as pd
+    import pyarrow.parquet as pq
 
     rng = random.Random(args.seed)
     if args.files:
@@ -171,22 +171,24 @@ def main():
                                  cache_dir=args.cache) for s in args.shards.split(",")]
     rows, runs, used, template, per_issue = [], 0, 0, None, Counter()
     for f in files:
-        df = pd.read_parquet(f, columns=["instance_id", "model_name", "target", "trajectory"])
-        df = df.sort_values(["instance_id", "target"], ascending=[True, False], kind="stable")  # passing runs first
+        runs_of = pq.read_table(f, columns=["instance_id", "model_name", "target", "trajectory"]).to_pylist()
+        runs_of.sort(key=lambda r: (r["instance_id"], not r["target"]))  # passing runs first
         if template is None:
-            template = template_lines([list(t) for t in df.trajectory[:args.template_runs]], args.template_share)
+            template = template_lines([r["trajectory"] for r in runs_of[:args.template_runs]], args.template_share)
             print(f"{len(template)} harness lines (in more than {args.template_share:.0%} of "
-                  f"{min(len(df), args.template_runs)} runs) left out", flush=True)
-        for r in df.itertuples():
-            if (args.passed_only and not r.target) or per_issue[r.instance_id] >= args.per_issue:
+                  f"{min(len(runs_of), args.template_runs)} runs) left out", flush=True)
+        for r in runs_of:
+            iid = r["instance_id"]
+            if (args.passed_only and not r["target"]) or per_issue[iid] >= args.per_issue:
                 continue
-            per_issue[r.instance_id] += 1
+            per_issue[iid] += 1
             runs += 1
-            made = examples(list(r.trajectory), rng, args, template)
+            made = examples(r["trajectory"], rng, args, template)
             used += bool(made)
-            split = "val" if int(hashlib.md5(r.instance_id.encode()).hexdigest(), 16) % 20 == 0 else "train"
-            rows += [{**e, "instance_id": r.instance_id, "model": r.model_name, "passed": bool(r.target),
+            split = "val" if int(hashlib.md5(iid.encode()).hexdigest(), 16) % 20 == 0 else "train"
+            rows += [{**e, "instance_id": iid, "model": r["model_name"], "passed": bool(r["target"]),
                       "split": split} for e in made]
+        del runs_of
         print(f"{Path(f).name}: {runs} runs read, {used} gave examples, {len(rows)} examples", flush=True)
     rng.shuffle(rows)
     if args.max_examples:
