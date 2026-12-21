@@ -11,7 +11,12 @@ Official pieces, from a pinned clone of github.com/xiaowu0162/LongMemEval-V2 (--
 (read from evaluation/harness.py without importing it, since it needs the openai package), the message layout
 ("### Memory context:" ... "### Question to answer:"), and the scoring functions of evaluation/qa_eval_metrics.py.
 
+Medium gives each question its own haystack (387-500 trajectories). Units are built once per domain for every
+trajectory in any of its Medium haystacks (the pool, sorted by id), and <domain>_medium.haystacks.json maps each
+question to its haystack as pool positions, in the haystack's order.
+
     python -m integrations.lmev2.data --data third_party/lmev2-data --tier small --out logs_lmev2/units
+    python -m integrations.lmev2.data --data third_party/lmev2-data --tier medium --out logs_lmev2/units
 """
 
 import argparse
@@ -148,14 +153,18 @@ def main():
     data, out = Path(args.data), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     questions, haystack = load_questions(data), load_haystack(data, args.tier)
-    if args.tier != "small":
-        raise SystemExit("medium: one haystack per question; build per-trajectory units once and share them (todo)")
     for domain in ("web", "enterprise"):
         ids = {tuple(haystack[q]) for q, item in questions.items() if item["domain"] == domain}
-        if len(ids) != 1:
-            raise RuntimeError(f"small {domain}: expected one shared haystack, found {len(ids)}")
-        order = list(next(iter(ids)))
+        if args.tier == "small":
+            if len(ids) != 1:
+                raise RuntimeError(f"small {domain}: expected one shared haystack, found {len(ids)}")
+            order = list(next(iter(ids)))
+        else:
+            order = sorted(set().union(*ids))
         position = {tid: i for i, tid in enumerate(order)}
+        if args.tier != "small":
+            stacks = {q: [position[t] for t in haystack[q]] for q, item in questions.items() if item["domain"] == domain}
+            (out / f"{domain}_{args.tier}.haystacks.json").write_text(json.dumps(stacks), encoding="utf-8")
         t0 = time.time()
         found: dict[int, tuple[list[dict], dict]] = {}
         for trajectory in stream_trajectories(data, set(order)):
@@ -172,6 +181,12 @@ def main():
         raw = sum(m["raw_tokens"] for m in metas)
         print(f"{domain}: {len(order)} trajectories, {len(units)} units, {sum(u['tokens'] for u in units)} unit tokens "
               f"(trees {raw} tokens raw), {time.time() - t0:.0f}s", flush=True)
+
+
+def load_haystacks(out: Path, domain: str, tier: str) -> dict[str, list[int]] | None:
+    """Medium: each question's haystack as pool positions (None for Small, whose haystack is every unit)."""
+    path = out / f"{domain}_{tier}.haystacks.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
 
 def load_units(out: Path, domain: str, tier: str) -> tuple[list[dict], list[dict]]:

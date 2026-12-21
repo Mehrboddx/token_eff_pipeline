@@ -21,6 +21,10 @@ Arms, one index build each per domain, packed and rendered as in contexts.py at 
 Each ranker scores every question, then leaves the GPU before the next one loads (Provence loads last). Rows keep
 the excerpt's unit ids ("kept"), so the reader (read.py --by-budget) can answer from them.
 
+--tier medium: the units are the domain's pool (data.py), each ranker is built once over it (BM25's statistics are
+the pool's), and each question ranks only the units of its own haystack; its kept units are stored in haystack
+order, so the reader sees trajectories in that order. CPC's unit vectors are kept in float16 there.
+
     python -m integrations.lmev2.budget_sweep --units logs_lmev2/units --out logs_lmev2/budget/rows.jsonl
     python -m integrations.lmev2.budget_sweep --out logs_lmev2/budget/rows.jsonl --summary
     python -m integrations.lmev2.budget_sweep --out a.jsonl,b.jsonl --summary    (rows of both files)
@@ -39,7 +43,7 @@ import numpy as np
 
 from integrations.amabench.data import count_tokens
 from integrations.lmev2.contexts import BM25, CPCIndex, DenseIndex, answer_phrases, pack, words
-from integrations.lmev2.data import load_questions, load_units, render
+from integrations.lmev2.data import load_haystacks, load_questions, load_units, render
 
 ARMS = ("random", "bm25", "dense", "cpc", "cpcq0", "cpcq", "provence")
 RANKERS = ("bm25", "dense", "cpc", "cpcq", "cpcq0")
@@ -183,8 +187,10 @@ def main():
         provence = ProvenceCompressor()
     for domain in args.domains.split(","):
         units, metas = load_units(Path(args.units), domain, args.tier)
+        stacks = load_haystacks(Path(args.units), domain, args.tier)
+        unit_t = np.array([u["t"] for u in units]) if stacks else None
         items = sorted((q for q in questions.values() if q["domain"] == domain and not q.get("image")
-                        and answer_phrases(q)), key=lambda q: q["id"])
+                        and answer_phrases(q) and (stacks is None or q["id"] in stacks)), key=lambda q: q["id"])
         if args.limit:
             items = items[:args.limit]
         todo = [q for q in items if any((q["id"], label(a), b) not in done for a in arms for b in budgets)]
@@ -209,7 +215,7 @@ def main():
                     index = CPCIndex(units)
                 else:
                     base = local_path(args.cpcq_base, args.cpcq_cache)
-                    index = CPCIndex(units, base_model=base, tokenizer_id=base,
+                    index = CPCIndex(units, base_model=base, tokenizer_id=base, half=stacks is not None,
                                      lora_id=str(Path(args.cpcq_adapter) / ("final" if name == "cpcq" else "step0")))
                 ranked[name] = [index.scores(q["question"]) for q in todo]
             del index
@@ -227,6 +233,10 @@ def main():
                 scores = {name: ranked[name][count - 1] for name in ranked}
                 if "random" in arms:
                     scores["random"] = np.random.default_rng(zlib.crc32(q["id"].encode())).random(len(units))
+                if stacks:  # Medium: only this question's haystack
+                    inside = np.isin(unit_t, stacks[q["id"]])
+                    scores = {name: np.where(inside, s, -np.inf) for name, s in scores.items()}
+                    order = {t: i for i, t in enumerate(stacks[q["id"]])}
                 extra = {}
                 for arm in arms:
                     if not sources(arm) or all((q["id"], label(arm), b) in done for b in budgets):
@@ -255,6 +265,8 @@ def main():
                                **extra.get(arm, {})}
                         try:
                             kept = [i for i in pack(units, metas, scores[arm], budget) if np.isfinite(scores[arm][i])]
+                            if stacks:
+                                kept.sort(key=lambda i: (order[units[i]["t"]], i))
                             text = render(units, metas, kept)
                             share = phrase_share(text, phrases)
                             row.update(tokens=count_tokens(text), units_kept=len(kept),

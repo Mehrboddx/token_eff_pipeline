@@ -110,8 +110,11 @@ def phrases_present(text: str, phrases: list[str] | None) -> bool | None:
 
 
 class CPCIndex:
-    def __init__(self, units: list[dict], preset: str = "mistral", max_seq_length: int = 6144, **model):
-        """`model` overrides the preset's base_model / lora_id / tokenizer_id (e.g. a CPC-trained Qwen)."""
+    def __init__(self, units: list[dict], preset: str = "mistral", max_seq_length: int = 6144, half: bool = False,
+                 **model):
+        """`model` overrides the preset's base_model / lora_id / tokenizer_id (e.g. a CPC-trained Qwen). `half` keeps
+        the unit vectors in float16 (Medium's 1.7M enterprise units: 8.8 GB instead of 17.6) and scores in float32
+        chunks."""
         import torch
 
         from core.cpc_compressor import CPCCompressor
@@ -135,13 +138,18 @@ class CPCIndex:
             end = start
             while end < len(units) and units[end]["t"] == units[start]["t"]:
                 end += 1
-            parts.append(self.cpc.embed_units(texts[start:end], prefixes[start:end], groups[start:end]).to(torch.float32))
+            parts.append(self.cpc.embed_units(texts[start:end], prefixes[start:end], groups[start:end])
+                         .to(torch.float16 if half else torch.float32))
             start = end
         self.matrix = torch.cat(parts)
+        del parts
 
     def scores(self, query: str) -> np.ndarray:
         q = self.cpc.embed_query(query).to(self.torch.float32).cpu()
-        return (self.matrix @ q).numpy()
+        if self.matrix.dtype == self.torch.float32:
+            return (self.matrix @ q).numpy()
+        step = 1 << 18
+        return np.concatenate([(self.matrix[i:i + step].float() @ q).numpy() for i in range(0, len(self.matrix), step)])
 
 
 class DenseIndex:
