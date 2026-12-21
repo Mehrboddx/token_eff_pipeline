@@ -16,6 +16,10 @@ softmax over every masked token of 8 x 6k tokens does not fit), through the inpu
 models have no LM head; Qwen3 ties them). The adapter at step 0 is saved too (an untrained control: the base
 model read bidirectionally and mean-pooled, as the CPC scorer reads it).
 
+With --extra, rows of the same fields from another source (integrations/cpctrain/agentic.py: next-decision examples
+from coding-agent runs) are added to CQR's train rows, each row's "split" field deciding train or val; their val rows
+are scored on their own (val_acc_extra) beside CQR's (val_acc).
+
     python -m integrations.cpctrain.train --base Qwen/Qwen3-Embedding-0.6B --out logs_cpctrain/qwen3-emb-0.6b
 """
 
@@ -206,6 +210,9 @@ def main():
     parser.add_argument("--mlm-probability", type=float, default=0.8)
     parser.add_argument("--mntp-weight", type=float, default=1.0)
     parser.add_argument("--mntp-positions", type=int, default=2048)
+    parser.add_argument("--extra", default=None, help="jsonl of extra rows with CQR's fields and a split field")
+    parser.add_argument("--extra-val", type=int, default=400, help="at most this many extra val rows are scored")
+    parser.add_argument("--no-cqr", action="store_true", help="train on the extra rows only")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
@@ -215,13 +222,29 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     base = local_path(args.base, args.cache)
     train_rows, val_rows = load_cqr(args.cache)
+    if args.no_cqr:
+        train_rows = []
+    extra_val_rows = []
+    if args.extra:
+        extra = read_rows(Path(args.extra))
+        extra_train = [r for r in extra if r.get("split") != "val"]
+        extra_val_rows = [r for r in extra if r.get("split") == "val"][:args.extra_val]
+        print(f"extra rows {args.extra}: train {len(extra_train)}, val {len(extra_val_rows)}", flush=True)
+        train_rows = train_rows + extra_train
     enc = Encoder(base)
     train, val = prepared(train_rows, enc.tok, rng, args), prepared(val_rows, enc.tok, rng, args)
-    print(f"usable examples: train {len(train)} of {len(train_rows)}, val {len(val)} of {len(val_rows)}; "
-          f"mask token id {enc.mask_id}", flush=True)
+    extra_val = prepared(extra_val_rows, enc.tok, rng, args)
+    print(f"usable examples: train {len(train)} of {len(train_rows)}, val {len(val)} of {len(val_rows)}, "
+          f"extra val {len(extra_val)}; mask token id {enc.mask_id}", flush=True)
+
+    def scores() -> dict:
+        row = evaluate(enc, val, args, rng)
+        if extra_val:
+            row.update({k + "_extra": v for k, v in evaluate(enc, extra_val, args, rng).items()})
+        return row
     enc.model.save_pretrained(out / "step0")
     log = (out / "train_log.jsonl").open("a", encoding="utf-8")
-    first = {"step": 0, **evaluate(enc, val, args, rng)}
+    first = {"step": 0, **scores()}
     print(first, flush=True)
     log.write(json.dumps(first) + "\n")
 
@@ -250,7 +273,7 @@ def main():
                "mntp": sum(s[1] for s in stats) / len(stats), "acc": sum(s[2] for s in stats) / len(stats),
                "seconds": round(time.time() - t0), "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 1)}
         if step % 33 == 0 or step == args.steps:
-            row.update(evaluate(enc, val, args, rng))
+            row.update(scores())
             enc.model.save_pretrained(out / f"step{step}")
         if step % 10 == 0 or "val_acc" in row or step == 1:
             print(row, flush=True)
