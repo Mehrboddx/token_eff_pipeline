@@ -12,3 +12,14 @@ huggingface_hub
 python-dotenv
 spacy
 pyarrow
+# PAST-Bench (integrations/pastbench: its runner, graders and mock services)
+pydantic
+pyyaml
+openai
+httpx
+fastapi
+uvicorn
+python-docx
+openpyxl
+pypdf
+python-pptx
