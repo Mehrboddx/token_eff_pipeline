@@ -222,6 +222,12 @@ class Endpoint:
         self.process.terminate()
         self.process.wait(60)
 
+    def context_full(self) -> int:
+        """How many agent turns the endpoint has ended because the prompt no longer fit (serve.py's /v1/stats)."""
+        import httpx
+
+        return httpx.get(f"{self.url}/stats", timeout=10).json()["context_full"]
+
     def chat(self, prompt: str, max_tokens: int = 1536) -> dict:
         import httpx
 
@@ -255,6 +261,7 @@ def run_episode(pastbench: Path, family: dict, episode: str, memory: str, intro:
     tasks_dir = _resolve_tasks_dir(task_yaml)
     provider = OpenAICompatProvider(model_id="qwen3.5-9b", api_key="unused", base_url=endpoint.url, temperature=0.0)
     trace_dir.mkdir(parents=True, exist_ok=True)
+    full_before = endpoint.context_full()
     t0 = time.time()
     with ServiceManager(task.services, cwd=tasks_dir.parent):
         trace_path = run_task(task, provider, trace_dir=trace_dir, prompt_cfg=cfg.prompt, model_cfg=cfg.model,
@@ -274,7 +281,8 @@ def run_episode(pastbench: Path, family: dict, episode: str, memory: str, intro:
             "task_score_native": compute_task_score(native),
             "turns": len([m for m in messages if m.message.role == "assistant"]),
             "input_tokens": sum(u.input_tokens for u in usage), "output_tokens": sum(u.output_tokens for u in usage),
-            "wall_s": round(wall, 1), "trace": str(trace_path)}
+            "wall_s": round(wall, 1), "trace": str(trace_path),
+            "context_full": int(endpoint.context_full() > full_before)}
 
 
 # ---------------------------------------------------------------- memory per arm
@@ -479,8 +487,9 @@ def stage_arms(args, fams, endpoint):
         row["memory_md5"] = digest
         cached = results.get((ctx["family"], ctx["episode"], digest))
         if cached:
-            row.update({k: cached[k] for k in ("completion", "native", "task_score_native", "turns",
-                                               "input_tokens", "output_tokens", "wall_s", "trace")})
+            row.update({k: cached.get(k) for k in ("completion", "native", "task_score_native", "turns",
+                                                   "input_tokens", "output_tokens", "wall_s", "trace",
+                                                   "context_full")})
             row.update({"error": "", "same_as": f"{cached['cond']}/{cached['arm']}"})
         else:
             try:
@@ -546,7 +555,7 @@ def stage_summary(args, fams):
                              ("pilot", lambda f: f in PILOT)):
             chosen = [(f, e) for f, e in episodes if keep(f)]
             lines.append(f"\n=== {metric} (x100), {subset} ===")
-            lines.append(f"{'arm':12s} {'n':>4s} {'mean':>6s} {'memory tok':>10s} {'input tok':>10s} {'turns':>6s}")
+            lines.append(f"{'arm':12s} {'n':>4s} {'mean':>6s} {'memory tok':>10s} {'input tok':>10s} {'turns':>6s} {'ctx full':>8s}")
             for cond, arm in arms:
                 have = [score[(f, e, cond, arm)] for f, e in chosen if (f, e, cond, arm) in score]
                 if not have:
@@ -555,7 +564,8 @@ def stage_summary(args, fams):
                 lines.append(f"{cond + '/' + arm:12s} {len(have):4d} {mean:6.1f} "
                              f"{sum(r.get('memory_tokens') or 0 for r in have) / len(have):10.0f} "
                              f"{sum(r.get('input_tokens') or 0 for r in have) / len(have):10.0f} "
-                             f"{sum(r.get('turns') or 0 for r in have) / len(have):6.1f}")
+                             f"{sum(r.get('turns') or 0 for r in have) / len(have):6.1f} "
+                             f"{sum(r.get('context_full') or 0 for r in have):8d}")
             lines.append("paired (points, 95% bootstrap CI, exact sign test):")
             for (ca, aa), (cb, ab) in ((("own", "cpcq"), ("own", "bm25")), (("pool", "cpcq"), ("pool", "bm25")),
                                        (("own", "cpcq"), ("own", "none")), (("own", "bm25"), ("own", "none")),

@@ -14,7 +14,10 @@ import threading
 import time
 import uuid
 
-MAX_PROMPT = 40000  # Qwen tokens; longer prompts get HTTP 400 (the episode is logged as an error)
+MAX_PROMPT = 40000  # Qwen tokens of prompt the endpoint takes
+# An agent turn (a request with tools) whose prompt is over MAX_PROMPT gets an empty reply with no tool calls, which
+# ends PAST-Bench's loop as "agent finished": the episode is graded on the state it reached, whatever the arm, rather
+# than dropped. /v1/stats counts these. Requests without tools (the llm arm's memory writer) still get HTTP 400.
 
 
 def text_of(content) -> str:
@@ -66,6 +69,11 @@ def main():
     tok, torch = model.tok, model.torch
     lock = threading.Lock()
     app = FastAPI()
+    stats = {"context_full": 0}
+
+    @app.get("/v1/stats")
+    def get_stats():
+        return dict(stats)
 
     @app.get("/v1/models")
     def models():
@@ -79,6 +87,14 @@ def main():
                                        add_generation_prompt=True, enable_thinking=False)
         enc = tok(text, return_tensors="pt", add_special_tokens=False)
         n_prompt = enc["input_ids"].shape[1]
+        if n_prompt > MAX_PROMPT and tools:
+            stats["context_full"] += 1
+            print(f"[serve] context full: prompt of {n_prompt} tokens over {MAX_PROMPT}, empty reply ends the episode",
+                  flush=True)
+            return {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "object": "chat.completion", "created": int(time.time()),
+                    "model": MODEL,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
         if n_prompt > MAX_PROMPT:
             return JSONResponse(status_code=400, content={"error": {
                 "message": f"prompt of {n_prompt} tokens exceeds {MAX_PROMPT}", "type": "context_length"}})
