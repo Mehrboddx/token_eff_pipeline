@@ -6,7 +6,7 @@
 #      their own history; rounds of native_contexts (4B) and native_run (9B);
 #   C. AgentRunbook-R on Small (integrations/lmev2/arbr.py): llm, embed, final passes; 9B reader at 16k and 32k,
 #      scored beside the Small bm25 and cpcq@4b answers.
-# Each test smokes first and stops on errors; each waits for GPU 1 to be idle for 30 minutes (it is shared).
+# Each test smokes first and stops on errors (that test only: the others still run); each waits for GPU 1 to be idle for 30 minutes (it is shared).
 #
 #   setsid nohup bash queue_out/tex_tests.sh > queue_out/tex_tests.log 2>&1 < /dev/null &
 cd ~/token_eff_pipeline
@@ -56,7 +56,7 @@ wait_gpu() {  # GPU 1 shared: idle (< 2 GB used) for 30 minutes straight, at mos
 
 echo "$(date) tex tests: $ONLY"
 
-if [[ "$ONLY" == *A* ]]; then
+if [[ "$ONLY" == *A* ]]; then (  # a subshell: a failure stops this test only
   echo "$(date) A. archive growth on LongMemEval-V2"
   wait_gpu
   S=logs_lmev2/growth_smoke; mkdir -p $S
@@ -88,7 +88,7 @@ if [[ "$ONLY" == *A* ]]; then
   run growth_sum no integrations.lmev2.growth --out $G --summary --answers $G/answers.jsonl > $G/summary.txt 2>&1
   cat $G/summary.txt
   echo "$(date) GROWTH_DONE"
-fi
+); fi
 
 native() {  # native <tag> <out> <args...>: rounds until nothing is pending
   tag=$1; out=$2; shift 2
@@ -106,7 +106,7 @@ native() {  # native <tag> <out> <args...>: rounds until nothing is pending
   cat "$out/native_summary.txt"
 }
 
-if [[ "$ONLY" == *B* ]]; then
+if [[ "$ONLY" == *B* ]]; then (  # a subshell: a failure stops this test only
   echo "$(date) B. PAST-Bench native sequential condition"
   [ -s logs_pastbench/full/base.jsonl ] || { echo "$(date) FAIL no PAST-Bench base runs"; exit 1; }
   wait_gpu
@@ -115,9 +115,9 @@ if [[ "$ONLY" == *B* ]]; then
   echo "$(date) NATIVE_SMOKE_DONE"
   native native logs_pastbench/full
   echo "$(date) NATIVE_DONE"
-fi
+); fi
 
-if [[ "$ONLY" == *C* ]]; then
+if [[ "$ONLY" == *C* ]]; then (  # a subshell: a failure stops this test only
   echo "$(date) C. AgentRunbook-R on LongMemEval-V2 Small"
   wait_gpu
   S=logs_lmev2/arbr_smoke; mkdir -p $S
@@ -157,5 +157,5 @@ if [[ "$ONLY" == *C* ]]; then
     --by-budget --pairs arbr:cpcq@4b >> $A/summary.txt 2>&1
   cat $A/summary.txt
   echo "$(date) ARBR_DONE"
-fi
+); fi
 echo "$(date) TEX_TESTS_DONE"
