@@ -31,6 +31,13 @@ EP03_recall_then_modify (the paper's pilot families) are reported apart from the
     python -m integrations.pastbench.run write    --out logs_pastbench           # 9B: the llm arm's memory
     python -m integrations.pastbench.run arms     --out logs_pastbench           # 9B: every arm's episodes
     python -m integrations.pastbench.run summary  --out logs_pastbench
+
+The native sequential condition (the tex: "the benchmark's native sequential condition also tests what happens when
+each arm builds its own history"): bm25, cpcq and llm each run every family's non-control episodes in order, and an
+episode's memory comes from that arm's own earlier runs (home fixture included); none is stage base. The 4B scorer
+and the 9B agent do not fit on GPU 1 together, so it goes in rounds, each arm one episode further per round:
+    native_contexts (4B: bm25 and cpcq memory for each arm's next episode), native_run (9B: those episodes, and the
+    llm arm's notes), native_status (prints NATIVE_PENDING n), native_summary (native_summary.txt)
 """
 
 import argparse
@@ -592,9 +599,229 @@ def stage_summary(args, fams):
     print(text)
 
 
+# ---------------------------------------------------------------- native sequential condition
+
+NATIVE_ARMS = ("bm25", "cpcq", "llm")
+
+
+def native_visible(family: dict) -> dict[str, list[str]]:
+    """The native condition: each arm runs a family's non-control episodes in order and builds its own history.
+    An episode sees the history_plan's sessions (evaluation episodes, as in histories()); any other non-control
+    episode sees every non-control episode before it."""
+    order = family["order"]
+    learnable = [e for e in order if family["roles"][e] != "control"]
+    plan = histories(family)
+    return {e: plan.get(e, [x for x in learnable if order.index(x) < order.index(e)]) for e in learnable}
+
+
+def native_state(args, fams):
+    """(arm, family) -> the next episode to run, and each arm's sessions so far."""
+    runs = jl(args.out / "native_runs.jsonl")
+    done = {(r["arm"], r["family"], r["episode"]): r for r in runs if not r.get("error")}
+    failures = {}
+    for r in runs:
+        if r.get("error"):
+            failures[(r["arm"], r["family"], r["episode"])] = failures.get((r["arm"], r["family"], r["episode"]), 0) + 1
+    nxt = {}
+    for family in fams:
+        learnable = [e for e in family["order"] if family["roles"][e] != "control"]
+        for arm in NATIVE_ARMS:
+            for episode in learnable:
+                key = (arm, family["id"], episode)
+                if key not in done and failures.get(key, 0) < 2:  # two failed attempts: left out, no session
+                    nxt[(arm, family["id"])] = episode
+                    break
+    return done, nxt
+
+
+def native_sessions(args, family: dict, arm: str, done: dict, seen: list[str]) -> list[dict]:
+    """The arm's own visible sessions: the home fixture, then its runs of the seen episodes, oldest first."""
+    if not seen:
+        return []
+    sessions = [{**item, "family": family["id"], "episode": "home"} for item in home_sessions(args.pastbench, family["home"])]
+    for episode in seen:
+        row = done.get((arm, family["id"], episode))
+        if row and row.get("trace"):
+            sessions.append({"family": family["id"], "episode": episode, "source": "earlier chat session",
+                             "lines": trace_lines(Path(row["trace"]))})
+    return sessions
+
+
+def stage_native_contexts(args, fams):
+    """The bm25 and cpcq arms' memory for each family's next episode, over that arm's own sessions."""
+    import numpy as np
+    import yaml
+
+    from integrations.lmev2.contexts import BM25, CPCIndex, words
+
+    out = args.out / "native_contexts.jsonl"
+    have = {(r["arm"], r["family"], r["episode"]) for r in jl(out)}
+    done, nxt = native_state(args, fams)
+    by_id = {f["id"]: f for f in fams}
+    jobs = []  # (arm, family, episode, sessions, query)
+    for (arm, fid), episode in nxt.items():
+        if arm not in ("bm25", "cpcq") or (arm, fid, episode) in have:
+            continue
+        family = by_id[fid]
+        sessions = native_sessions(args, family, arm, done, native_visible(family)[episode])
+        query = yaml.safe_load(open(family["dir"] / episode / "task.yaml", encoding="utf-8"))["prompt"]["text"]
+        jobs.append((arm, fid, episode, sessions, query))
+    scored = {}
+    cpc_jobs = [j for j in jobs if j[0] == "cpcq" and j[3]]
+    if cpc_jobs:
+        from integrations.cpctrain.train import local_path
+
+        base = local_path(args.cpcq_base, args.cpcq_cache)
+        cpc_units, spans = [], []
+        for k, (_, _, _, sessions, _) in enumerate(cpc_jobs):
+            start = len(cpc_units)
+            for sid, session in enumerate(sessions):
+                cpc_units += [{"t": len(spans) * 1000 + sid, "s": -1, "text": line} for line in session["lines"]]
+            spans.append((start, len(cpc_units)))
+        index = CPCIndex(cpc_units, base_model=base, tokenizer_id=base, lora_id=str(Path(args.cpcq_adapter) / "final"))
+        for (arm, fid, episode, _, query), (a, b) in zip(cpc_jobs, spans):
+            scored[(arm, fid, episode)] = index.scores(query)[a:b]
+        del index
+        gc.collect()
+    for arm, fid, episode, sessions, query in jobs:
+        units = [(sid, i) for sid, s in enumerate(sessions) for i in range(len(s["lines"]))]
+        if not units:
+            memory = ""
+        else:
+            if arm == "bm25":
+                scores = BM25([words(sessions[sid]["lines"][i]) for sid, i in units]).scores(words(query))
+            else:
+                scores = scored[(arm, fid, episode)]
+            memory = pack(sessions, units, np.asarray(scores), BUDGET)
+        append(out, {"arm": arm, "family": fid, "episode": episode, "memory": memory,
+                     "memory_tokens": tokens(memory), "history_sessions": len(sessions)})
+    print(f"native contexts: {len(jobs)} written", flush=True)
+
+
+def stage_native_run(args, fams, endpoint):
+    """Each arm's next episode in every family, with its memory (bm25, cpcq: native_contexts; llm: the acting model
+    rewrites its notes after each of the arm's own visible sessions)."""
+    done, nxt = native_state(args, fams)
+    contexts = {(r["arm"], r["family"], r["episode"]): r for r in jl(args.out / "native_contexts.jsonl")}
+    notes_path = args.out / "native_llm_notes.jsonl"
+    notes = {tuple(r["key"]): r for r in jl(notes_path)}  # (family, episodes seen...) -> memory after them
+    by_id = {f["id"]: f for f in fams}
+    out = args.out / "native_runs.jsonl"
+    count = 0
+    for (arm, fid), episode in sorted(nxt.items()):
+        family = by_id[fid]
+        seen = native_visible(family)[episode]
+        row = {"arm": arm, "family": fid, "episode": episode, "role": family["roles"][episode],
+               "history_sessions": len(seen)}
+        if arm in ("bm25", "cpcq"):
+            ctx = contexts.get((arm, fid, episode))
+            if ctx is None:
+                continue
+            memory = ctx["memory"]
+        else:
+            sessions = native_sessions(args, family, arm, done, seen)
+            memory, calls, used_in, used_out = "", 0, 0, 0
+            if sessions:
+                memory = "(empty)"
+                for k in range(len(sessions)):
+                    key = (fid, arm, *[s["episode"] + ":" + str(len(s["lines"])) for s in sessions[:k + 1]])
+                    if key in notes:
+                        memory = notes[key]["memory"]
+                        continue
+                    session = render(sessions, {k: list(range(len(sessions[k]["lines"])))})
+                    if tokens(session) > 20000:
+                        lines = session.splitlines()
+                        session = "\n".join(lines[:len(lines) * 2 // 3][:400] + ["[...]"] + lines[-150:])
+                    reply = endpoint.chat(WRITER.format(budget=BUDGET, memory=memory, session=session))
+                    calls += 1
+                    used_in += reply["prompt_tokens"]
+                    used_out += reply["completion_tokens"]
+                    memory = reply["text"] or memory
+                    while tokens(memory) > BUDGET:
+                        memory = "\n".join(memory.splitlines()[:-1])
+                    notes[key] = {"key": list(key), "memory": memory}
+                    append(notes_path, notes[key])
+            row.update(writer_calls=calls, writer_input_tokens=used_in, writer_output_tokens=used_out)
+        row["memory_tokens"] = tokens(memory)
+        try:
+            row.update(run_episode(args.pastbench, family, episode, memory,
+                                   LLM_INTRO if arm == "llm" else INTRO, endpoint,
+                                   args.out / "traces" / f"native_{arm}", args.wall_scale))
+            row["error"] = ""
+        except Exception as caught:
+            row["error"] = f"{type(caught).__name__}: {caught}"[:300]
+        append(out, row)
+        count += 1
+        print(f"native/{arm} {fid}/{episode}: completion {row.get('completion')} memory {row['memory_tokens']} tok "
+              f"{row['error']}", flush=True)
+    print(f"native run: {count} episodes", flush=True)
+
+
+def stage_native_status(args, fams):
+    _, nxt = native_state(args, fams)
+    print(f"NATIVE_PENDING {len(nxt)}", flush=True)
+
+
+def stage_native_summary(args, fams):
+    base = {(r["family"], r["episode"]): r for r in jl(args.out / "base.jsonl") if not r.get("error")}
+    done, _ = native_state(args, fams)
+    plans = {f["id"]: histories(f) for f in fams}
+    roles = {(f["id"], e): f["roles"][e] for f in fams for e in f["order"]}
+    # the scored set: evaluation episodes with a non-empty history (as in the checkpoint summary)
+    episodes = sorted((fid, e) for fid, plan in plans.items() for e, seen in plan.items()
+                      if roles.get((fid, e)) == "evaluation" and seen)
+    score = {}
+    for (fid, e) in episodes:
+        if (fid, e) in base:
+            score[(fid, e, "none")] = base[(fid, e)]
+        for arm in NATIVE_ARMS:
+            r = done.get((arm, fid, e))
+            if r and r.get("completion") is not None:
+                score[(fid, e, arm)] = r
+    arms = ("none",) + NATIVE_ARMS
+    lines = ["PAST-Bench native sequential condition: each arm runs every family's non-control episodes in order and "
+             "builds its own history (bm25, cpcq@4b at 4,000 cl100k tokens; llm = notes the 9B rewrites after each "
+             "of its own sessions; none = the no-memory runs). Scored: evaluation episodes with a history; acting "
+             "model Qwen3.5-9B greedy, one run each, judge off",
+             "episodes run: " + ", ".join(f"{a} {sum(1 for k in done if k[0] == a)}" for a in NATIVE_ARMS)]
+    for metric in ("completion", "native"):
+        for subset, keep in (("all", lambda f: True), ("held-out", lambda f: f not in PILOT),
+                             ("pilot", lambda f: f in PILOT)):
+            chosen = [(f, e) for f, e in episodes if keep(f)]
+            lines.append(f"\n=== {metric} (x100), {subset} ===")
+            lines.append(f"{'arm':8s} {'n':>4s} {'mean':>6s} {'memory tok':>10s} {'input tok':>10s} {'turns':>6s}")
+            for arm in arms:
+                have = [score[(f, e, arm)] for f, e in chosen if (f, e, arm) in score]
+                if have:
+                    lines.append(f"{arm:8s} {len(have):4d} {100 * sum(r[metric] for r in have) / len(have):6.1f} "
+                                 f"{sum(r.get('memory_tokens') or 0 for r in have) / len(have):10.0f} "
+                                 f"{sum(r.get('input_tokens') or 0 for r in have) / len(have):10.0f} "
+                                 f"{sum(r.get('turns') or 0 for r in have) / len(have):6.1f}")
+            lines.append("paired (points, 95% bootstrap CI, exact sign test):")
+            for a, b in (("cpcq", "bm25"), ("cpcq", "none"), ("bm25", "none"), ("llm", "none"), ("cpcq", "llm")):
+                both = [(f, e) for f, e in chosen if (f, e, a) in score and (f, e, b) in score]
+                lines.append(f"  {a} vs {b}: " + paired([score[(f, e, a)][metric] for f, e in both],
+                                                        [score[(f, e, b)][metric] for f, e in both]))
+    writer = [r for k, r in done.items() if k[0] == "llm"]
+    if writer:
+        lines.append(f"\nllm arm writer cost per episode: {sum(r.get('writer_calls', 0) for r in writer) / len(writer):.1f} "
+                     f"calls, {sum(r.get('writer_input_tokens', 0) for r in writer) / len(writer):.0f} input tokens")
+    lines.append("\nby family (completion x100; none / bm25 / cpcq / llm):")
+    for family in sorted({f for f, _ in episodes}):
+        cells = []
+        for arm in arms:
+            have = [score[(f, e, arm)]["completion"] for f, e in episodes if f == family and (f, e, arm) in score]
+            cells.append(f"{100 * sum(have) / len(have):5.1f}" if have else "    -")
+        lines.append(f"  {family:40s} " + " ".join(cells))
+    text = "\n".join(lines)
+    (args.out / "native_summary.txt").write_text(text + "\n", encoding="utf-8")
+    print(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("stage", choices=("base", "contexts", "write", "arms", "summary"))
+    parser.add_argument("stage", choices=("base", "contexts", "write", "arms", "summary", "native_contexts",
+                                          "native_run", "native_status", "native_summary"))
     parser.add_argument("--out", type=Path, default=Path("logs_pastbench"))
     parser.add_argument("--pastbench", type=Path, default=Path("third_party/PAST-Bench"))
     parser.add_argument("--families", default="", help="comma-separated family ids (default: all 26)")
@@ -617,14 +844,18 @@ def main():
     sys.path.insert(0, str(args.pastbench / "src"))
     os.chdir(args.pastbench)  # mock services and fixtures are addressed from the benchmark's root
     fams = families(args.pastbench / "self-evolve-tasks-v2", [f for f in args.families.split(",") if f] or None)
-    if args.stage in ("base", "write", "arms"):
+    if args.stage in ("base", "write", "arms", "native_run"):
         endpoint = Endpoint(args.port, args.serve)
         try:
-            {"base": stage_base, "write": stage_write, "arms": stage_arms}[args.stage](args, fams, endpoint)
+            {"base": stage_base, "write": stage_write, "arms": stage_arms,
+             "native_run": stage_native_run}[args.stage](args, fams, endpoint)
         finally:
             endpoint.close()
     elif args.stage == "contexts":
         stage_contexts(args, fams)
+    elif args.stage in ("native_contexts", "native_status", "native_summary"):
+        {"native_contexts": stage_native_contexts, "native_status": stage_native_status,
+         "native_summary": stage_native_summary}[args.stage](args, fams)
     else:
         stage_summary(args, fams)
 

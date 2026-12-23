@@ -14,6 +14,8 @@ Rows of the budget sweep (budget_sweep.py, several budgets per arm): --budgets 1
 and each answer's arm is named arm/16k (score.py then pairs arms at the same budget).
 
     python -m integrations.lmev2.read --contexts logs_lmev2/budget/kept4b.jsonl --budgets 16000 --arms bm25,cpcq@4b
+
+Rows that carry their memory text ("memory", e.g. arbr.py's AgentRunbook-R contexts) are read as given.
 """
 
 import argparse
@@ -109,10 +111,11 @@ def main():
         todo = [r for r in rows if r["domain"] == domain]
         if not todo:
             continue
-        units, metas = load_units(Path(args.units), domain, args.tier)
+        units, metas = (None, None) if all("memory" in r for r in todo) else load_units(Path(args.units), domain,
+                                                                                         args.tier)
         for row in todo:
             q = questions[row["question_id"]]
-            memory = render(units, metas, row["kept"])
+            memory = row["memory"] if "memory" in row else render(units, metas, row["kept"])
             user = user_message(memory, q["question"])
             if args.show:
                 print("=" * 100, "\n", row["question_id"], row["arm"], q["answer"], "\n", prompts[domain][:300], "...\n",
