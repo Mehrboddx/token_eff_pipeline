@@ -185,6 +185,7 @@ def method(repo: Path, store: Store, workspace: Path, embedder_path: str):
             stub = types.ModuleType(name)
             stub.__getattr__ = lambda attr: type(attr, (), {"__class_getitem__": classmethod(lambda cls, item: cls)})
             sys.modules[name] = stub
+    import memory_modules.memory  # noqa: F401  (first, as the harness does: it imports every method)
     from memory_modules import agentrunbook_r as arb
     from memory_modules import trajectory_store
 
