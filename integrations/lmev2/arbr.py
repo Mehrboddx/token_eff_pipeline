@@ -176,6 +176,15 @@ def method(repo: Path, store: Store, workspace: Path, embedder_path: str):
     """An AgentRunbookR with the official settings, local clients, and no screenshot files."""
     if str(repo) not in sys.path:
         sys.path.insert(0, str(repo))
+    import importlib.util
+
+    if importlib.util.find_spec("agents") is None:
+        # memory_modules/memory.py imports every method, and the coding-agent ones import the OpenAI Agents SDK
+        # (not installed; AgentRunbook-R does not use it): stand-in modules whose names are placeholder classes
+        for name in ("agents", "agents.editor"):
+            stub = types.ModuleType(name)
+            stub.__getattr__ = lambda attr: type(attr, (), {"__class_getitem__": classmethod(lambda cls, item: cls)})
+            sys.modules[name] = stub
     from memory_modules import agentrunbook_r as arb
     from memory_modules import trajectory_store
 
