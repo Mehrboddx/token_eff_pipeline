@@ -180,10 +180,16 @@ def method(repo: Path, store: Store, workspace: Path, embedder_path: str):
 
     if importlib.util.find_spec("agents") is None:
         # memory_modules/memory.py imports every method, and the coding-agent ones import the OpenAI Agents SDK
-        # (not installed; AgentRunbook-R does not use it): stand-in modules whose names are placeholder classes
+        # (not installed; AgentRunbook-R does not use it): stand-in modules whose names are placeholder classes.
+        # Dunder names stay missing: code that walks sys.modules reads __file__ etc. and must not get a class
+        def placeholder(attr):
+            if attr.startswith("__"):
+                raise AttributeError(attr)
+            return type(attr, (), {"__class_getitem__": classmethod(lambda cls, item: cls)})
+
         for name in ("agents", "agents.editor"):
             stub = types.ModuleType(name)
-            stub.__getattr__ = lambda attr: type(attr, (), {"__class_getitem__": classmethod(lambda cls, item: cls)})
+            stub.__getattr__ = placeholder
             sys.modules[name] = stub
     import memory_modules.memory  # noqa: F401  (first, as the harness does: it imports every method)
     from memory_modules import agentrunbook_r as arb
