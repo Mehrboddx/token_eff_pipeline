@@ -126,7 +126,9 @@ class Store:
             self.chat[key] = r
             with self.chat_path.open("a", encoding="utf-8") as sink:
                 sink.write(json.dumps(r, ensure_ascii=False) + "\n")
-        self.log.append(("chat", r["prompt_tokens"], r["output_tokens"], r["seconds"]))
+        # a request over the prompt limit is rejected unprocessed (as a server would): counted apart, not as input
+        self.log.append(("rejected", 0, 0, 0.0) if r["error"].startswith("prompt of") else
+                        ("chat", r["prompt_tokens"], r["output_tokens"], r["seconds"]))
         if r["error"]:
             raise RuntimeError(r["error"])
         return r["text"]
@@ -178,7 +180,7 @@ def method(repo: Path, store: Store, workspace: Path, embedder_path: str):
         sys.path.insert(0, str(repo))
     import importlib.util
 
-    if importlib.util.find_spec("agents") is None:
+    if "agents" not in sys.modules and importlib.util.find_spec("agents") is None:  # stubs stay from domain to domain
         # memory_modules/memory.py imports every method, and the coding-agent ones import the OpenAI Agents SDK
         # (not installed; AgentRunbook-R does not use it): stand-in modules whose names are placeholder classes.
         # Dunder names stay missing: code that walks sys.modules reads __file__ etc. and must not get a class
@@ -291,6 +293,7 @@ def run(args, phase: str) -> None:
         cost[domain] = {"trajectories": len(order), "raw_state_entries": len(memory.raw_state_entries),
                         "event_entries": len(memory.event_entries),
                         "ingest_calls": sum(1 for k in ingest if k[0] == "chat"),
+                        "ingest_rejected_calls": sum(1 for k in ingest if k[0] == "rejected"),
                         "ingest_prompt_tokens": sum(k[1] for k in ingest if k[0] == "chat"),
                         "ingest_output_tokens": sum(k[2] for k in ingest if k[0] == "chat"),
                         "ingest_gpu_s": round(sum(k[3] for k in ingest if k[0] == "chat"), 1),
