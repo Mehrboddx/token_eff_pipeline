@@ -31,7 +31,7 @@ compress() {  # compress <name> <log dir> <score cache> <limit>
     -v "$PWD/third_party/hsc-cache/tiktoken:/tiktoken" -e TIKTOKEN_CACHE_DIR=/tiktoken \
     -e HF_HOME=/hf -e HF_HUB_OFFLINE=1 -e USE_HUB_KERNELS=NO -e HOME=/tmp -e PYTHONUNBUFFERED=1 \
     -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e USER="$(id -un)" -e LOGNAME="$(id -un)" \
-    longmemeval-eval python -m eval.longmemeval --stage compress --limit "$4" --seed 42 \
+    longmemeval-eval --stage compress --limit "$4" --seed 42 \
       --compressor cpc --cpc-preset mistral --cpc-max-seq-length 6144 --cpc-attention bidirectional \
       --cpc-base Qwen/Qwen3-Embedding-4B --cpc-cache /hf2 --cpc-lora /adapter/qwen3-emb-4b/final \
       --token-budget 4000 --sentence-threshold 20 --recent-turns 4 --min-unit-words 4 \
