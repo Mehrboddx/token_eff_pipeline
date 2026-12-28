@@ -280,6 +280,18 @@ def build_agent(project=PROJECT_ID, location=LOCATION, reader="plain", model=MOD
     )
 
 
+def cpc_model_from_args(args):
+    """--cpc-base / --cpc-lora as build_tokenwise's cpc_model (None: the preset's own model)."""
+    if not getattr(args, "cpc_base", None):
+        return None
+    if not args.cpc_lora:
+        raise SystemExit("--cpc-base needs --cpc-lora")
+    from integrations.cpctrain.train import local_path
+
+    base = local_path(args.cpc_base, args.cpc_cache)
+    return {"base_model": base, "tokenizer_id": base, "lora_id": args.cpc_lora}
+
+
 def build_tokenwise(
     compressor: str,
     cpc_max_seq_length: int = 6144,
@@ -323,7 +335,8 @@ def build_tokenwise(
 
         key = cpc_cache_key(cpc_preset, cpc_max_seq_length, cpc_attention, **encoder)
         if cpc_model:
-            key += "-" + "-".join(Path(str(v)).name for _, v in sorted(cpc_model.items()))
+            # Adapters are saved as <run>/final, so the run directory is part of the key too.
+            key += "-" + "-".join("_".join(Path(str(v)).parts[-2:]) for _, v in sorted(cpc_model.items()))
         model = (
             CachedScorer(factory, score_cache, key)
             if score_cache
@@ -594,7 +607,12 @@ def run_tag(stage, settings):
         parts.append("locomo")
     compressor = settings.get("compressor")
     if compressor == "cpc":
-        parts.append(f"cpc-{settings.get('cpc_preset')}")
+        if settings.get("cpc_lora"):
+            # A CPC-trained other base: named after its adapter's run directory (e.g. cpcq-qwen3-emb-4b).
+            lora = Path(settings["cpc_lora"])
+            parts.append(f"cpcq-{(lora.parent if lora.name in ('final', 'step0') else lora).name}")
+        else:
+            parts.append(f"cpc-{settings.get('cpc_preset')}")
         if settings.get("cpc_attention") == "causal":
             parts.append("causal")
     elif compressor == "none":
@@ -1391,6 +1409,14 @@ def main():
         "model, well beyond an 8GB card; run it on Vertex AI instead (see scripts/deploy.sh).",
     )
     parser.add_argument(
+        "--cpc-base",
+        default=None,
+        help="Another CPC base model in place of the preset's (e.g. Qwen/Qwen3-Embedding-4B, the cpcq encoder); "
+        "its tokenizer is the base's own. Needs --cpc-lora.",
+    )
+    parser.add_argument("--cpc-lora", default=None, help="The CPC LoRA adapter trained for --cpc-base (a directory).")
+    parser.add_argument("--cpc-cache", default=None, help="Hugging Face cache holding --cpc-base.")
+    parser.add_argument(
         "--cpc-attention",
         choices=["bidirectional", "causal"],
         default="bidirectional",
@@ -1683,6 +1709,9 @@ def main():
             "paper_cpc",
             "paper_dates",
             "ablate",
+            "cpc_base",
+            "cpc_lora",
+            "cpc_cache",
         ):
             if key in run_start:
                 setattr(args, key, run_start[key])
@@ -1707,6 +1736,7 @@ def main():
                 "dataset": args.dataset,
                 "compressor": args.compressor,
                 "cpc_preset": args.cpc_preset,
+                "cpc_lora": args.cpc_lora if args.cpc_base else None,
                 "cpc_attention": args.cpc_attention,
                 "token_budget": args.token_budget,
                 "selection": asdict(selection_from_args(args)),
@@ -1752,6 +1782,7 @@ def main():
         dycp=dycp_settings(args),
         provence=provence_settings(args),
         cpc_ablate=tuple(args.ablate),
+        cpc_model=cpc_model_from_args(args),
     )
     if args.entity_weight > 0:
         if not args.entity_keys:
@@ -1808,7 +1839,11 @@ def main():
                 "question_types": question_types,
                 "compressor": args.compressor,
                 "cpc_preset": args.cpc_preset if args.compressor == "cpc" else None,
-                "cpc_base_model": CPC_BASE_MODELS.get(args.cpc_preset) if args.compressor == "cpc" else None,
+                "cpc_base_model": (args.cpc_base or CPC_BASE_MODELS.get(args.cpc_preset))
+                if args.compressor == "cpc" else None,
+                # Only for a CPC-trained other base (--cpc-base); resume reads these three back.
+                **({"cpc_base": args.cpc_base, "cpc_lora": args.cpc_lora, "cpc_cache": args.cpc_cache}
+                   if args.compressor == "cpc" and args.cpc_base else {}),
                 "cpc_max_seq_length": args.cpc_max_seq_length if args.compressor == "cpc" else None,
                 "cpc_attention": args.cpc_attention if args.compressor == "cpc" else None,
                 "token_budget": args.token_budget,
