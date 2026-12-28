@@ -4,7 +4,7 @@
 # setting is run 0001's (CPC-Mistral 4k: limit 500, seed 42, sentence threshold 20, recent turns 4, min unit words 4,
 # sequence length 6144, bidirectional attention, default selection); only the encoder differs. The compress log
 # carries evidence recall per question; the answers (Gemini) are a later --stage answer on it.
-# First a 5-question smoke (logs_lmes_smoke), then the full run (logs/, its own score cache). Waits for GPU 1 to be
+# First a 5-question smoke (logs_lmes_smoke), then the full run (logs_lmes, its own score cache). Waits for GPU 1 to be
 # idle (< 2 GB) for 30 minutes straight, since it is shared.
 #
 #   cp scripts/lmes_cpcq4b.sh queue_out/ && setsid nohup bash queue_out/lmes_cpcq4b.sh > queue_out/lmes_cpcq4b.log 2>&1 &
@@ -38,7 +38,7 @@ compress() {  # compress <name> <log dir> <score cache> <limit>
       --log-dir "$2" --score-cache "$3"
 }
 
-mkdir -p logs_lmes_smoke/score_cache logs/score_cache_cpcq4b
+mkdir -p logs_lmes_smoke/score_cache logs_lmes/score_cache  # logs/ belongs to root (older containers)
 wait_gpu || exit 1
 compress smoke logs_lmes_smoke logs_lmes_smoke/score_cache 5 || { echo "$(date) FAIL smoke"; exit 1; }
 smoke=$(ls -t logs_lmes_smoke/eval_longmemeval_run*_compress_cpcq-qwen3-emb-4b_b4000.jsonl | head -1)
@@ -49,5 +49,5 @@ echo "$(date) SMOKE_OK $smoke"
 sleep 60  # the smoke's memory is freed; wait the full 30 minutes again only if someone else took GPU 1 meanwhile
 used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 1)
 { [ -n "$used" ] && [ "$used" -lt 2000 ]; } || wait_gpu || exit 1
-compress full logs logs/score_cache_cpcq4b 500 || { echo "$(date) FAIL full"; exit 1; }
-echo "$(date) LMES_CPCQ4B_DONE $(ls -t logs/eval_longmemeval_run*_compress_cpcq-qwen3-emb-4b_b4000.jsonl | head -1)"
+compress full logs_lmes logs_lmes/score_cache 500 || { echo "$(date) FAIL full"; exit 1; }
+echo "$(date) LMES_CPCQ4B_DONE $(ls -t logs_lmes/eval_longmemeval_run*_compress_cpcq-qwen3-emb-4b_b4000.jsonl | head -1)"
