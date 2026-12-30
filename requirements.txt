@@ -23,3 +23,4 @@ python-docx
 openpyxl
 pypdf
 python-pptx
+nltk  # LoCoMo's official F1 (Porter stemmer; no data download)
