@@ -18,3 +18,7 @@ logs_ama/
 logs_marena/
 logs_replay/
 logs_lmev2/
+logs_lmes/
+logs_rep/
+logs_rep_smoke/
+logs_rep_inputs/

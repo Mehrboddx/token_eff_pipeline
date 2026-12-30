@@ -16,6 +16,13 @@ and each answer's arm is named arm/16k (score.py then pairs arms at the same bud
     python -m integrations.lmev2.read --contexts logs_lmev2/budget/kept4b.jsonl --budgets 16000 --arms bm25,cpcq@4b
 
 Rows that carry their memory text ("memory", e.g. arbr.py's AgentRunbook-R contexts) are read as given.
+
+An API reader (read_api.py) answers the same prompts: --prompts-out writes each row's system prompt and user
+message instead of reading (no model), and --rescore applies the official scoring to the API's raw replies.
+
+    python -m integrations.lmev2.read --contexts logs_lmev2/budget/kept4b.jsonl --budgets 16000 \
+        --arms bm25,cpcq@4b --prompts-out logs_rep/lmev2/prompts.jsonl
+    python -m integrations.lmev2.read --rescore logs_rep/lmev2/raw_r1.jsonl --out logs_rep/lmev2/answers_r1.jsonl
 """
 
 import argparse
@@ -25,6 +32,7 @@ from pathlib import Path
 
 from integrations.lmev2.data import (
     LLM_JUDGED,
+    count_tokens,
     load_questions,
     load_units,
     metrics,
@@ -76,6 +84,48 @@ def score(qa, question: dict, reply: str) -> dict:
     return {"parsed": parsed, "eval": name, "judged": True, "correct": bool(correct), "unknown": unknown}
 
 
+def write_prompts(rows: list[dict], questions: dict, prompts: dict, units_dir: Path, tier: str, path: Path) -> None:
+    """The reader's exact system prompt and user message for each row, for an API reader."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    with path.open("w", encoding="utf-8") as sink:
+        for domain in ("web", "enterprise"):
+            todo = [r for r in rows if r["domain"] == domain]
+            if not todo:
+                continue
+            units, metas = (None, None) if all("memory" in r for r in todo) else load_units(units_dir, domain, tier)
+            for row in todo:
+                q = questions[row["question_id"]]
+                memory = row["memory"] if "memory" in row else render(units, metas, row["kept"])
+                user = user_message(memory, q["question"])
+                sink.write(json.dumps({"question_id": q["id"], "domain": domain, "arm": row["arm"],
+                                       "question_type": q["question_type"], "memory_tokens": row["tokens"],
+                                       "system": prompts[domain], "user": user,
+                                       "prompt_cl100k": count_tokens(prompts[domain]) + count_tokens(user)},
+                                      ensure_ascii=False) + "\n")
+                count += 1
+    print(f"wrote {count} prompts to {path}", flush=True)
+
+
+def rescore(qa, questions: dict, raw: Path, out: Path) -> None:
+    """Records in this reader's form, with the official scoring, from read_api.py's raw replies (last reply per
+    question and arm wins; failed calls are kept as errors, unscored)."""
+    latest = {}
+    for r in map(json.loads, raw.open(encoding="utf-8")):
+        latest[(r["question_id"], r["arm"])] = r
+    with out.open("w", encoding="utf-8") as sink:
+        for r in latest.values():
+            q = questions[r["question_id"]]
+            record = {"question_id": q["id"], "domain": r["domain"], "arm": r["arm"], "question_type": q["question_type"],
+                      "raw": r["raw"][:4000], "prompt_tokens": r["prompt_tokens"],
+                      "completion_tokens": r["completion_tokens"], "memory_tokens": r["memory_tokens"],
+                      "model": r["model"], "error": r["error"]}
+            if not r["error"]:
+                record.update(score(qa, q, r["raw"]))
+            sink.write(json.dumps(record, ensure_ascii=False) + "\n")
+    print(f"rescored {len(latest)} replies into {out}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", default="third_party/lmev2-data")
@@ -88,17 +138,25 @@ def main():
     parser.add_argument("--budgets", default="", help="budget sweep rows: these budgets, arms named arm/16k")
     parser.add_argument("--max-new", type=int, default=2048)
     parser.add_argument("--show", type=int, default=0, help="print this many prompts and stop (no model)")
+    parser.add_argument("--prompts-out", default="", help="write the prompts here (jsonl) instead of reading")
+    parser.add_argument("--rescore", default="", help="score an API reader's raw replies (read_api.py) into --out")
     args = parser.parse_args()
 
     questions = load_questions(Path(args.data))
     prompts = system_prompts(Path(args.repo))
     qa = metrics(Path(args.repo))
+    if args.rescore:
+        rescore(qa, questions, Path(args.rescore), Path(args.out))
+        return
     arms = set(args.arms.split(",")) if args.arms else None
     budgets = {int(b) for b in args.budgets.split(",")} if args.budgets else None
     rows = [r for r in map(json.loads, Path(args.contexts).open(encoding="utf-8"))
             if not r["error"] and (arms is None or r["arm"] in arms) and (budgets is None or r["budget"] in budgets)]
     if budgets is not None:
         rows = [{**r, "arm": f"{r['arm']}/{r['budget'] // 1000}k"} for r in rows]
+    if args.prompts_out:
+        write_prompts(rows, questions, prompts, Path(args.units), args.tier, Path(args.prompts_out))
+        return
     out = Path(args.out)
     done = set()
     if out.exists():
